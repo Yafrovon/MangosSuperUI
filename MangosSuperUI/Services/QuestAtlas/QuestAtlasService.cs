@@ -298,6 +298,7 @@ public class QuestAtlasService
                     targetType = (int)l.target_type,
                     targetParam = (int)l.target_param1,
                     chatType = l.chat_type == null ? (int?)null : (int)l.chat_type,
+                    textId = (int)l.command == 0 && l.male_text != null || (int)l.command == 0 && l.female_text != null ? (int)l.dataint : 0,
                     text,
                     comments = (string?)l.comments
                 });

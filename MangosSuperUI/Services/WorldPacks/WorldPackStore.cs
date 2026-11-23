@@ -123,7 +123,34 @@ CREATE TABLE IF NOT EXISTS wp_npc_baseline (
   original_entry INT UNSIGNED NOT NULL,
   installed_entry INT UNSIGNED NULL,
   pending_entry INT UNSIGNED NULL,
-  pack_id INT NOT NULL);");
+  pack_id INT NOT NULL);
+CREATE TABLE IF NOT EXISTS wp_spawn_baseline (
+  tbl VARCHAR(16) NOT NULL,
+  guid INT UNSIGNED NOT NULL,
+  map INT NOT NULL,
+  x DOUBLE NOT NULL, y DOUBLE NOT NULL, z DOUBLE NOT NULL, o DOUBLE NOT NULL,
+  ix DOUBLE NULL, iy DOUBLE NULL, iz DOUBLE NULL,
+  pack_id INT NOT NULL,
+  PRIMARY KEY (tbl, guid));
+CREATE TABLE IF NOT EXISTS wp_text_baseline (
+  row_key VARCHAR(64) PRIMARY KEY,
+  original_male TEXT NULL,
+  original_female TEXT NULL,
+  installed TEXT NULL,
+  pack_id INT NOT NULL);
+CREATE TABLE IF NOT EXISTS wp_quest_reset_log (
+  request_id VARCHAR(64) PRIMARY KEY,
+  entry INT UNSIGNED NOT NULL,
+  scope VARCHAR(8) NOT NULL,
+  pack_id INT NOT NULL,
+  build_id INT NOT NULL,
+  rows_removed INT NOT NULL,
+  done_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS wp_quest_override (
+  entry INT UNSIGNED PRIMARY KEY,
+  pack_id INT NOT NULL,
+  patch TINYINT UNSIGNED NOT NULL,
+  installed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP);");
         _schemaReady = true;
     }
 

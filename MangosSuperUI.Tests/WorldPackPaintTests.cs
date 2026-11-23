@@ -66,6 +66,20 @@ public class WorldPackPaintTests
     }
 
     [Fact]
+    public void Paint_FullChunk_NeverEvictsTheKeptLayer()
+    {
+        // Layer 4 (a road's shoulder, just painted) is the least visible; the road must evict another layer instead.
+        var half = Enumerable.Repeat((byte)136, TerrainPaint.Pixels).ToArray();
+        var tex = new List<int> { 1, 2, 3, 4 };
+        var alphas = new List<byte[]?> { null, (byte[])half.Clone(), (byte[])half.Clone(), new byte[TerrainPaint.Pixels] };
+        alphas[3]![0] = 17;
+        TerrainPaint.PaintChunk(tex, alphas, 9, (r, _) => r == 0 ? 1f : 0f, keep: 4);
+        Assert.Contains(4, tex);
+        Assert.Contains(9, tex);
+        Assert.Equal(4, tex.Count);
+    }
+
+    [Fact]
     public void RoadAmount_And_PixelWorld_MatchTheClient()
     {
         Assert.Equal(1f, TerrainPaint.RoadAmount(2f, 6f, 2f, 1f));
@@ -73,6 +87,77 @@ public class WorldPackPaintTests
         Assert.Equal(0.5f, TerrainPaint.RoadAmount(4f, 6f, 2f, 1f), 5);
         var p0 = TerrainPaint.PixelWorld(32, 48, 0, 0, 0, 0);
         Assert.Equal(-16 * WorldCoords.Tile - TerrainPaint.ChunkSize / 128f, p0.X, 2);
+    }
+
+    [Fact]
+    public void RoadLook_PinnedValues_MatchTheClient()
+    {
+        // The same numbers MSUIClient's WorldBuilder wire check asserts against TerrainPaintLaw (from
+        // `dotnet run --project tools/road-survey -- --pins` in MSUIClient). Equal means the preview is the build.
+        Assert.Equal(0.9095273f, TerrainPaint.RoadAmountAt(new Vector2(-8914.25f, -135.5f), 2.5f, new(6f, 2f, 1f, 1.5f, 0.3f, 12345)));
+        Assert.Equal(0.21115795f, TerrainPaint.RoadAmountAt(new Vector2(-8914.25f, -135.5f), 3.9f, new(6f, 2f, 1f, 1.5f, 0.3f, 12345)));
+        Assert.Equal(0f, TerrainPaint.RoadAmountAt(new Vector2(1500.75f, -4400.125f), 4.4f, new(5f, 1.5f, 0.85f, 2.5f, 0.6f, 987654321)));
+        Assert.Equal(0.5614184f, TerrainPaint.RoadAmountAt(new Vector2(-100f, 100f), 1f, new(8f, 3f, 0.9f, 0f, 0.5f, 7)));
+        Assert.Equal(1f, TerrainPaint.RoadAmountAt(new Vector2(0.5f, 0.5f), 0f, new(4f, 1f, 1f, 3f, 0f, 2147483647)));
+        Assert.Equal(0.075655505f, TerrainPaint.Fbm(12.5f, -3.25f, 99));
+        Assert.Equal(1267005859, TerrainPaint.SeedFor("Road QA"));
+        // No ragged/patchy: exactly the old plain band, so paths saved before road looks paint unchanged.
+        Assert.Equal(TerrainPaint.RoadAmount(3.5f, 6f, 2f, 0.8f), TerrainPaint.RoadAmountAt(new Vector2(3f, 4f), 3.5f, new(6f, 2f, 0.8f)));
+    }
+
+    [Fact]
+    public void GradedPath_ReadsRoadLookAndShoulder()
+    {
+        var road = GradedPath.Parse("elwynn road", """
+            {"map":0,"points":[[-8888,-280,80],[-8860,-262,79]],"width":4,"grade":false,
+             "surface":{"texture":"Tileset\\Elwynn\\ElwynnCobbleStoneBase.blp","width":4.2,"softEdge":3,"strength":0.8,
+                        "ragged":0.8,"patchy":0.25,"seed":42,
+                        "shoulder":{"texture":"Tileset\\Elwynn\\ElwynnDirtBase2.blp","extra":5.2,"softEdge":3,"strength":0.9}}}
+            """);
+        var s = road.Surface!;
+        Assert.Equal(0.8f, s.Ragged);
+        Assert.Equal(0.25f, s.Patchy);
+        Assert.Equal(42, s.Seed);
+        Assert.Equal("Tileset\\Elwynn\\ElwynnDirtBase2.blp", s.Shoulder!.Texture);
+        var shoulder = s.ShoulderLook!.Value;
+        Assert.Equal(4.2f + 2f * 5.2f, shoulder.Width, 4);
+        Assert.Equal(143, shoulder.Seed);
+        Assert.Equal(shoulder.Reach, s.Reach);   // the wider shoulder decides which tiles the build touches
+        var plain = GradedPath.Parse("plain", """
+            {"map":0,"points":[[0,0,1],[10,0,1]],"width":6,"grade":false,"surface":{"texture":"Tileset\\Elwynn\\ElwynnCobbleStoneBase.blp"}}
+            """);
+        Assert.Null(plain.Surface!.Shoulder);
+        Assert.Equal(0f, plain.Surface.Ragged);
+    }
+
+    [Fact]
+    public void PaintSurface_LaysTheShoulderUnderTheRoad()
+    {
+        var data = DataDir();
+        if (data == null) return;
+        using var set = new VanillaArchiveSet(data);
+        var bytes = set.ReadFile(WorldCoords.AdtPath("Azeroth", Col, Row))!;
+        var doc = AdtDocument.Parse(bytes, Col, Row);
+        // A straight road through the tile's middle chunk row, along world Y.
+        float x0 = (32 - Row) * WorldCoords.Tile - 8.5f * TerrainPaint.ChunkSize;
+        float y0 = (32 - Col) * WorldCoords.Tile;
+        string points = FormattableString.Invariant($"[[{x0},{y0 - 20},80],[{x0},{y0 - 500},80]]");
+        var road = GradedPath.Parse("r", "{\"map\":0,\"points\":" + points + """
+            ,"width":4,"grade":false,
+             "surface":{"texture":"Tileset\\Elwynn\\ElwynnCobbleStoneBase.blp","width":4,"softEdge":1,"strength":1,
+                        "shoulder":{"texture":"Tileset\\Elwynn\\ElwynnDirtBase2.blp","extra":4,"softEdge":1,"strength":1}}}
+            """);
+        Assert.True(road.PaintSurface(doc) > 0);
+        var re = AdtDocument.Parse(doc.Write(), Col, Row);
+        int hit = re.ChunkIndex(5, 8);
+        var layers = re.ChunkLayers(hit);
+        float Weight(string texture, int pixelRow) =>
+            layers.Where(l => l.texture.Equals(texture, StringComparison.OrdinalIgnoreCase)).Sum(l => l.alpha[pixelRow * 64 + 20]);
+        int centreRow = (int)((((32 - Row) * WorldCoords.Tile - 8 * TerrainPaint.ChunkSize) - x0) / (TerrainPaint.ChunkSize / 64f));
+        int shoulderRow = centreRow + (int)MathF.Round(4f / (TerrainPaint.ChunkSize / 64f));   // 4 yd off the centre line
+        Assert.True(Weight(Cobble, centreRow) > 0.9f, $"road on the centre line: {Weight(Cobble, centreRow)}");
+        Assert.True(Weight("Tileset\\Elwynn\\ElwynnDirtBase2.blp", shoulderRow) > 0.9f,
+            $"dirt shoulder beside the road: {Weight("Tileset\\Elwynn\\ElwynnDirtBase2.blp", shoulderRow)}");
     }
 
     // ── the ADT writer ──

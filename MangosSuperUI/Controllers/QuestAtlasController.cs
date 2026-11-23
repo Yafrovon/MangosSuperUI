@@ -11,11 +11,13 @@ public class QuestAtlasController : Controller
 {
     private readonly QuestAtlasService _atlas;
     private readonly ReliefService _relief;
+    private readonly QuestFactsService _facts;
 
-    public QuestAtlasController(QuestAtlasService atlas, ReliefService relief)
+    public QuestAtlasController(QuestAtlasService atlas, ReliefService relief, QuestFactsService facts)
     {
         _atlas = atlas;
         _relief = relief;
+        _facts = facts;
     }
 
     public IActionResult Index() => View();
@@ -23,6 +25,42 @@ public class QuestAtlasController : Controller
     /// <summary>GET /QuestAtlas/Zones — top-level zones that own quests (subzones folded in).</summary>
     [HttpGet]
     public async Task<IActionResult> Zones() => Json(await _atlas.ZonesAsync());
+
+    /// <summary>
+    /// GET /QuestAtlas/Facts?creatures=1,2&amp;objects=..&amp;quests=..&amp;items=..&amp;holders=.. — read-only live facts for the
+    /// client's quest guardrails (spawn counts, quest existence/requirements/followers, item sources, characters holding a
+    /// quest). Comma-separated ids, at most 64 per list.
+    /// </summary>
+    [HttpGet]
+    public async Task<IActionResult> Facts(string? creatures, string? objects, string? quests, string? items, string? holders, string? texts)
+    {
+        static IEnumerable<uint> Ids(string? csv) => (csv ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(s => uint.TryParse(s, out uint v) ? v : 0u).Where(v => v != 0);
+        try { return Json(new { success = true, facts = await _facts.FactsAsync(Ids(creatures), Ids(objects), Ids(quests), Ids(items), Ids(holders), Ids(texts)) }); }
+        catch (Exception ex) { return Json(new { success = false, error = ex.Message }); }
+    }
+
+    /// <summary>GET /QuestAtlas/StockQuest?entry=12 — a stock quest's own row, givers/enders and whether a pack may
+    /// override it (QUEST_TABLETOP.md §13, slice 3). Read-only.</summary>
+    [HttpGet]
+    public async Task<IActionResult> StockQuest(uint entry)
+    {
+        try
+        {
+            var q = await _facts.StockQuestAsync(entry);
+            return q is null ? Json(new { success = false, error = $"no stock quest {entry}" }) : Json(new { success = true, quest = q });
+        }
+        catch (Exception ex) { return Json(new { success = false, error = ex.Message }); }
+    }
+
+    /// <summary>GET /QuestAtlas/Spawns?table=creature&amp;entry=234&amp;map=0 — spawn guids and places of one entry (slice 4:
+    /// moving a stock spawn needs its guid). Read-only.</summary>
+    [HttpGet]
+    public async Task<IActionResult> Spawns(string table, uint entry, int map)
+    {
+        try { return Json(new { success = true, spawns = await _facts.SpawnsAsync(table ?? "creature", entry, map) }); }
+        catch (Exception ex) { return Json(new { success = false, error = ex.Message }); }
+    }
 
     /// <summary>GET /QuestAtlas/Zone?areaId=40 — the full bundle for one zone's table.</summary>
     [HttpGet]

@@ -231,6 +231,7 @@ body.sidebar-rail-hidden .sidebar {
 
 .sidebar-groups[data-active-section="admin"] .sidebar-section[data-section="admin"],
 .sidebar-groups[data-active-section="tuning"] .sidebar-section[data-section="tuning"],
+.sidebar-groups[data-active-section="worldbuilding"] .sidebar-section[data-section="worldbuilding"],
 .sidebar-groups[data-active-section="aibots"] .sidebar-section[data-section="aibots"],
 .sidebar-groups[data-active-section="devdata"] .sidebar-section[data-section="devdata"],
 .sidebar-groups[data-active-section="wiki"] .sidebar-section[data-section="wiki"],

@@ -234,3 +234,10 @@ select.qa-input option { background: var(--qa-panel-solid); color: var(--qa-ink)
     .qa-stage.card-open .qa-layers { right: 14px; }
     .qa-hud { left: 14px; }
 }
+
+/* Quest text editing (QUEST_TABLETOP.md §13 slice 6) */
+.qa-edit-actions { margin-top: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.qa-btn { background: rgba(242, 193, 78, 0.12); border: 1px solid var(--qa-gold); color: var(--qa-gold); border-radius: 5px; padding: 4px 12px; font-size: 12px; cursor: pointer; }
+.qa-btn.ghost { border-color: var(--qa-line); color: var(--qa-ink-dim); background: none; }
+.qa-edit-label { display: block; margin-top: 10px; font-size: 11.5px; color: var(--qa-ink-dim); }
+.qa-edit-label select, .qa-edit-text { display: block; width: 100%; margin-top: 4px; background: rgba(0, 0, 0, 0.35); color: var(--qa-ink); border: 1px solid var(--qa-line); border-radius: 4px; padding: 6px; font: inherit; font-size: 13px; }

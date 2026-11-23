@@ -80,6 +80,9 @@ and cartographer's table.
 - **Level as height** (quests lifted by level; chains as staircases) — a layer toggle candidate.
 - **Loot layer** — reward quality, per-class slot coverage, Lootifier variants.
 - **Editing** through `wp_op` (text first, then chain links, then rewards).
+  **Text editing built 2026-11-15** (card "Edit text", `wwwroot/js/questatlas/textedit.js`): pack quests write their own
+  `dbrow:quest_template` doc, Blizzard quests a `quest-override` (same id, extra patch-10 row). Everything else is edited on
+  the client's Quest Tabletop (MSUIClient `shared_docs/QUEST_TABLETOP.md` §13). The page now lives under **Worldbuilding**.
 - **patch-7 terrain** — the relief reads the stock client MPQs; pack-sculpted terrain (Gilneas)
   needs the published patch in the reader's chain to show.
 - Subzones by AreaTable (today membership is ZoneOrSort or giver-on-board).

@@ -1,0 +1,67 @@
+@{
+    ViewData["Title"] = "World Packs";
+}
+
+@* World Packs overview (MSUIClient shared_docs/QUEST_TABLETOP.md §13.4, Worldbuilding section). Read-only: what each pack
+   holds - including its changes to Blizzard content (quest overrides, spawn moves, line rewrites) - and the last publish.
+   Authoring happens in the client (World Builder, Quest Tabletop) and the Quest Atlas text editor. *@
+
+<div class="app-shell">
+    <partial name="_Sidebar" />
+
+    <div class="main-content">
+        <div class="content-header">
+            <h1><i class="fa-solid fa-box-archive" style="color: var(--accent);"></i> World Packs</h1>
+            <p>Every World Content Pack, what it adds and what Blizzard content it changes. Edits are made in the client's World Builder and Quest Tabletop (and quest text in the Quest Atlas).</p>
+        </div>
+        <div class="content-body">
+            <div class="card" style="padding: 14px 16px; margin-bottom: 14px;" id="wpBuild">Loading the last publish&hellip;</div>
+            <div id="wpPacks"><div class="card" style="padding: 14px 16px;">Loading packs&hellip;</div></div>
+        </div>
+    </div>
+</div>
+
+@section Scripts {
+<script>
+(async () => {
+    const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const label = {
+        'quest-override': 'Blizzard quests changed', 'spawn-override': 'Blizzard spawns moved', 'text-override': 'Blizzard lines rewritten',
+        'npc-replacement': 'Blizzard NPCs replaced', 'quest-reset': 'quest resets requested (next restarting publish)', 'dbrow:quest_template': 'quests', 'dbrow:creature_template': 'NPCs',
+        'dbrow:creature': 'NPC placements', 'dbrow:gameobject': 'object placements', 'tile': 'map tiles', 'path': 'paths', 'map': 'maps',
+    };
+    const stockKinds = ['quest-override', 'spawn-override', 'text-override', 'npc-replacement', 'quest-reset'];
+    try {
+        const [p, d] = await Promise.all([fetch('/WorldPacks/Packs').then(r => r.json()), fetch('/WorldPacks/Docs').then(r => r.json())]);
+        const b = p.lastBuild;
+        document.getElementById('wpBuild').innerHTML = b
+            ? `<strong>Last publish</strong> &middot; build #${esc(b.buildId ?? '?')} ${(b.builtAt ?? b.finishedAt) ? '&middot; ' + esc(b.builtAt ?? b.finishedAt) : ''}`
+            : '<strong>Last publish</strong> &middot; none yet';
+        const docs = d.docs ?? [];
+        const cards = (p.packs ?? []).map(pack => {
+            const mine = docs.filter(x => x.packId === pack.id);
+            const byKind = {};
+            mine.forEach(x => byKind[x.kind] = (byKind[x.kind] ?? 0) + 1);
+            const stock = stockKinds.filter(k => byKind[k]).map(k => {
+                const keys = mine.filter(x => x.kind === k).map(x => x.kind === 'quest-override' ? `${esc(x.body?.Title ?? x.docKey)} (${esc(x.docKey)})${x.body?.retired ? ' &middot; retired' : ''}` : esc(x.docKey));
+                return `<div style="margin-top:6px"><strong>${label[k]}</strong> (${byKind[k]}): <span style="color:var(--text-muted)">${keys.slice(0, 12).join(', ')}${keys.length > 12 ? ` and ${keys.length - 12} more` : ''}</span></div>`;
+            }).join('');
+            const own = Object.entries(byKind).filter(([k]) => !stockKinds.includes(k))
+                .map(([k, n]) => `${n} ${esc(label[k] ?? k.replace('dbrow:', ''))}`).join(' &middot; ');
+            return `<div class="card" style="padding: 14px 16px; margin-bottom: 12px;">
+                <div style="display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap">
+                    <div><strong style="font-size:15px">${esc(pack.name)}</strong> <span style="color:var(--text-muted)">${esc(pack.packKey)}</span></div>
+                    <div>${pack.enabled ? '<span style="color:#7fc77f">Included in publish</span>' : '<span style="color:var(--text-muted)">Draft only</span>'}</div>
+                </div>
+                ${pack.description ? `<div style="color:var(--text-muted); margin-top:4px">${esc(pack.description)}</div>` : ''}
+                <div style="margin-top:8px">${own || '<span style="color:var(--text-muted)">No content of its own.</span>'} &middot; ${pack.placements} placed objects &middot; ${pack.undoableOps} edits to undo</div>
+                ${stock}
+            </div>`;
+        });
+        document.getElementById('wpPacks').innerHTML = cards.join('') || '<div class="card" style="padding:14px 16px">No packs yet. Create one in the client: Creator Mode &rsaquo; World &rsaquo; Pack.</div>';
+    } catch (e) {
+        document.getElementById('wpPacks').innerHTML = `<div class="card" style="padding:14px 16px">Could not load packs: ${esc(e.message)}</div>`;
+    }
+})();
+</script>
+}

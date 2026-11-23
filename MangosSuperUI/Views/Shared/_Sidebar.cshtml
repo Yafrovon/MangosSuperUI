@@ -17,10 +17,12 @@
         "worlds" or "changes" or "activity" => "state",
         "spells" or "spellcompleter" => "spells",
         "patch" => currentAction.Equals("VisualLab", StringComparison.OrdinalIgnoreCase) ? "archive" : "spells",
-        "gameobjects" => "archive",
+        "gameobjects" => "world",
         "items" or "retextureengine" => "content",
         "loottuner" or "instances" or "lootifier" or "questlootifier" or "craftinglootifier" or "professiontuning" => "loot",
-        "worldeditor" or "worldmap" or "questatlas" => "world",
+        "worldeditor" or "worldmap" => "world",
+        "questatlas" => "quests",
+        "worldpacks" => "packs",
         "rates" => "rates",
         "database" or "functiongraph" or "sourcemap" => "data",
         "circuittrace" => "devtools",
@@ -36,7 +38,8 @@
     string activeSection = activeGroup switch
     {
         "operations" or "server" or "state" => "admin",
-        "content" or "loot" or "spells" or "world" or "rates" or "archive" => "tuning",
+        "content" or "loot" or "spells" or "rates" or "archive" => "tuning",
+        "world" or "quests" or "packs" => "worldbuilding",
         "bots" => "aibots",
         "data" or "devtools" or "gamedev" => "devdata",
         "wiki" => "wiki",
@@ -49,7 +52,8 @@
     var macroSections = new[]
     {
         new { Key = "admin",   Label = "Server Administration", Icon = "fa-server",   Sub = "Operations, players & server health", Ctl = "Home",      Act = "Index" },
-        new { Key = "tuning",  Label = "Gameplay Tuning",       Icon = "fa-sliders",  Sub = "Items, loot, spells, world & rates",  Ctl = "Items",     Act = "Index" },
+        new { Key = "tuning",  Label = "Gameplay Tuning",       Icon = "fa-sliders",  Sub = "Items, loot, spells & rates",         Ctl = "Items",     Act = "Index" },
+        new { Key = "worldbuilding", Label = "Worldbuilding",   Icon = "fa-map",      Sub = "World, quests & packs",               Ctl = "QuestAtlas", Act = "Index" },
         new { Key = "aibots",  Label = "AI Bot Control",        Icon = "fa-robot",    Sub = "Fleet, brains & chat",                Ctl = "Bots",      Act = "Fleet" },
         new { Key = "devdata", Label = "Data & Development",    Icon = "fa-database", Sub = "Database, source & tooling",          Ctl = "Database",  Act = "Index" },
         new { Key = "wiki",    Label = "Wiki",                  Icon = "fa-book",     Sub = "Documentation",                       Ctl = "Wiki",      Act = "Index" },
@@ -300,8 +304,24 @@
             </ul>
         </div>
 
-        <!-- World & Maps -->
-        <div class="sidebar-section" data-group="world" data-section="tuning">
+        <!-- Quests (Worldbuilding) -->
+        <div class="sidebar-section" data-group="quests" data-section="worldbuilding">
+            <div class="sidebar-section-title" data-toggle-group="quests">
+                <span>Quests</span>
+                <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
+            </div>
+            <ul class="sidebar-nav sidebar-nav-collapsible">
+                <li class="sidebar-nav-item" data-nav-key="questatlas">
+                    <a asp-controller="QuestAtlas" asp-action="Index" class="@NavClass("QuestAtlas")">
+                        <i class="fa-solid fa-chess-board"></i>
+                        Quest Atlas
+                    </a>
+                </li>
+            </ul>
+        </div>
+
+        <!-- World & Maps (Worldbuilding) -->
+        <div class="sidebar-section" data-group="world" data-section="worldbuilding">
             <div class="sidebar-section-title" data-toggle-group="world">
                 <span>World &amp; Maps</span>
                 <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
@@ -313,16 +333,32 @@
                         World Map
                     </a>
                 </li>
-                <li class="sidebar-nav-item" data-nav-key="questatlas">
-                    <a asp-controller="QuestAtlas" asp-action="Index" class="@NavClass("QuestAtlas")">
-                        <i class="fa-solid fa-chess-board"></i>
-                        Quest Atlas
-                    </a>
-                </li>
                 <li class="sidebar-nav-item" data-nav-key="worldeditor">
                     <a asp-controller="WorldEditor" asp-action="Index" class="@NavClass("WorldEditor")">
                         <i class="fa-solid fa-mountain-sun"></i>
                         3D World Editor
+                    </a>
+                </li>
+                <li class="sidebar-nav-item" data-nav-key="gameobjects">
+                    <a asp-controller="GameObjects" asp-action="Index" class="@NavClass("GameObjects")">
+                        <i class="fa-solid fa-cubes"></i>
+                        Game Objects
+                    </a>
+                </li>
+            </ul>
+        </div>
+
+        <!-- World Packs (Worldbuilding) -->
+        <div class="sidebar-section" data-group="packs" data-section="worldbuilding">
+            <div class="sidebar-section-title" data-toggle-group="packs">
+                <span>World Packs</span>
+                <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
+            </div>
+            <ul class="sidebar-nav sidebar-nav-collapsible">
+                <li class="sidebar-nav-item" data-nav-key="worldpacks">
+                    <a asp-controller="WorldPacks" asp-action="Index" class="@NavClass("WorldPacks")">
+                        <i class="fa-solid fa-box-archive"></i>
+                        Packs &amp; overrides
                     </a>
                 </li>
             </ul>
@@ -367,12 +403,6 @@
                     <a asp-controller="Patch" asp-action="VisualLab" class="@(currentController.Equals("Patch", StringComparison.OrdinalIgnoreCase) && currentAction.Equals("VisualLab", StringComparison.OrdinalIgnoreCase) ? "active" : "")">
                         <i class="fa-solid fa-cube"></i>
                         Spell Visualizer
-                    </a>
-                </li>
-                <li class="sidebar-nav-item" data-nav-key="gameobjects">
-                    <a asp-controller="GameObjects" asp-action="Index" class="@NavClass("GameObjects")">
-                        <i class="fa-solid fa-cubes"></i>
-                        Game Objects
                     </a>
                 </li>
             </ul>

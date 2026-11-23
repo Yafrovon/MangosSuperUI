@@ -1252,6 +1252,14 @@ public sealed class WorldPackAudit
                 if (L(q, c) != 0 && !Exists("item_template", L(q, c))) Add("C8", "error", who, $"{c} {L(q, c)} does not exist");
             foreach (var c in new[] { "PrevQuestId", "NextQuestInChain" })
                 if (L(q, c) != 0 && !Exists("quest_template", Math.Abs(L(q, c)))) Add("C8", "error", who, $"{c} {L(q, c)} does not exist");
+            // A prerequisite chain that comes back to the quest can never be started (QUEST_TABLETOP.md §13.2).
+            long at = Math.Abs(L(q, "PrevQuestId"));
+            for (int step = 0; at != 0 && step < 64; step++)
+            {
+                if (at == id) { Add("C8", "error", who, "its prerequisite chain loops back to itself: it can never be started"); break; }
+                var prev = Rows("quest_template").FirstOrDefault(r => L(r, "entry") == at);
+                at = prev is null ? 0 : Math.Abs(L(prev, "PrevQuestId"));
+            }
         }
 
         // C9 — EventAI actions.

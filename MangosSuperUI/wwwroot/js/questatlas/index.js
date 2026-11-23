@@ -5,6 +5,7 @@ import { Stage, TILE } from './stage.js';
 import { AtlasModel } from './model.js';
 import { Pieces } from './pieces.js';
 import { WorldDressing } from './world.js';
+import { openTextEditor } from './textedit.js';
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -366,7 +367,9 @@ function renderQuestCard(q) {
         <div class="qa-badges">${badgeHtml}</div>
         ${people}${chain}
         <div class="qa-tabs">${tabs.map(t => `<button class="qa-tab${t.key === active ? ' on' : ''}" data-tab="${t.key}">${t.label}${t.n ? `<span class="n">${t.n}</span>` : ''}</button>`).join('')}</div>
-        ${tabs.map(t => `<div class="qa-tabpane" data-pane="${t.key}"${t.key === active ? '' : ' hidden'}>${t.html}</div>`).join('')}`);
+        ${tabs.map(t => `<div class="qa-tabpane" data-pane="${t.key}"${t.key === active ? '' : ' hidden'}>${t.html}</div>`).join('')}
+        <div class="qa-edit-actions"><button class="qa-btn" data-edit-text="${q.id}" title="Write the quest text here; the client's Quest Tabletop edits everything else">Edit text</button></div>
+        <div id="qaEditHost"></div>`);
 }
 
 const lv = l => l > 0 ? l : '·';
@@ -600,6 +603,12 @@ function wireFilters() {
             setPref('cardTab', tab.dataset.tab);
             $('qaCard').querySelectorAll('.qa-tab').forEach(t => t.classList.toggle('on', t === tab));
             $('qaCard').querySelectorAll('.qa-tabpane').forEach(p => p.hidden = p.dataset.pane !== tab.dataset.tab);
+            return;
+        }
+        const edit = ev.target.closest('[data-edit-text]');
+        if (edit) {
+            const quest = state.model?.quests.get(+edit.dataset.editText);
+            if (quest) openTextEditor($('qaEditHost'), quest, text => { Object.assign(quest.text, text); renderQuestCard(quest); });
             return;
         }
         const goto = ev.target.closest('[data-goto]');

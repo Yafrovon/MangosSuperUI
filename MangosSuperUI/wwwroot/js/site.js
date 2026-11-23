@@ -100,7 +100,8 @@
     // and mirrored by data-section="" on each .sidebar-section in _Sidebar.cshtml.
     var SECTIONS = [
         { key: 'admin', label: 'Server Administration', icon: 'fa-server', groups: ['operations', 'server', 'state'] },
-        { key: 'tuning', label: 'Gameplay Tuning', icon: 'fa-sliders', groups: ['content', 'loot', 'spells', 'world', 'rates', 'archive'] },
+        { key: 'tuning', label: 'Gameplay Tuning', icon: 'fa-sliders', groups: ['content', 'loot', 'spells', 'rates', 'archive'] },
+        { key: 'worldbuilding', label: 'Worldbuilding', icon: 'fa-map', groups: ['quests', 'world', 'packs'] },
         { key: 'aibots', label: 'AI Bot Control', icon: 'fa-robot', groups: ['bots'] },
         { key: 'devdata', label: 'Data & Development', icon: 'fa-database', groups: ['data', 'devtools', 'gamedev'] },
         { key: 'wiki', label: 'Wiki', icon: 'fa-book', groups: ['wiki'] },
@@ -116,6 +117,8 @@
         loot: { name: 'Loot', icon: 'fa-dice-d20' },
         spells: { name: 'Spells', icon: 'fa-wand-sparkles' },
         world: { name: 'World & Maps', icon: 'fa-map-location-dot' },
+        quests: { name: 'Quests', icon: 'fa-chess-board' },
+        packs: { name: 'World Packs', icon: 'fa-box-archive' },
         rates: { name: 'Rates', icon: 'fa-gauge-high' },
         archive: { name: 'Archive', icon: 'fa-box-archive' },
         bots: { name: 'Bots', icon: 'fa-robot' },
@@ -136,7 +139,7 @@
 
     // Default group order + item order within each group
     var DEFAULT_ORDER = {
-        groups: ['operations', 'server', 'state', 'content', 'loot', 'spells', 'world', 'rates', 'archive', 'bots', 'data', 'devtools', 'gamedev', 'wiki', 'gameworld', 'superui'],
+        groups: ['operations', 'server', 'state', 'content', 'loot', 'spells', 'rates', 'archive', 'quests', 'world', 'packs', 'bots', 'data', 'devtools', 'gamedev', 'wiki', 'gameworld', 'superui'],
         items: {
             operations: ['home', 'console', 'players', 'accounts', 'realm'],
             server: ['serverlogs', 'livelogs', 'config'],
@@ -144,9 +147,11 @@
             content: ['items', 'retextureengine'],
             loot: ['loottuner', 'instances', 'lootifier', 'questlootifier', 'craftinglootifier', 'professiontuning'],
             spells: ['spells', 'patch', 'spellcompleter'],
-            world: ['worldmap', 'worldeditor'],
+            quests: ['questatlas'],
+            world: ['worldmap', 'worldeditor', 'gameobjects'],
+            packs: ['worldpacks'],
             rates: ['rates-xp', 'rates-rep', 'rates-honor'],
-            archive: ['visuallab', 'gameobjects'],
+            archive: ['visuallab'],
             bots: ['bots-dashboard', 'bots-fleet', 'bots-map', 'bots-chatfeel', 'bots-chatcapacity'],
             data: ['database', 'sourcemap'],
             devtools: ['circuittrace'],
