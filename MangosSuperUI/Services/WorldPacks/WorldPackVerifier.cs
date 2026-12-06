@@ -117,6 +117,30 @@ public sealed class WorldPackVerifier
             await admin.OpenAsync();
             try { _ = await WorldPackNpcReplacements.PrepareAsync(conn, admin, docs); }
             catch (Exception ex) { report.Findings.Add(new AuditFinding("C0", "error", "NPC replacements", ex.Message)); }
+            try
+            {
+                var resets = await WorldPackQuestResets.PendingAsync(admin, docs);
+                if (resets.Count > 0)
+                    report.Findings.Add(new AuditFinding("C8", "info", "quest resets",
+                        $"{resets.Count} quest reset(s) pending ({string.Join(", ", resets.Select(r => $"{r.Entry} {r.Scope}"))}): they run at the next publish that restarts the server"));
+            }
+            catch (Exception ex) { report.Findings.Add(new AuditFinding("C0", "error", "quest resets", ex.Message)); }
+            try { _ = await WorldPackTextOverrides.PrepareAsync(conn, admin, docs); }
+            catch (Exception ex) { report.Findings.Add(new AuditFinding("C0", "error", "text rewrites", ex.Message)); }
+            try { _ = await WorldPackSpawnOverrides.PrepareAsync(conn, admin, docs); }
+            catch (Exception ex) { report.Findings.Add(new AuditFinding("C0", "error", "spawn moves", ex.Message)); }
+            try
+            {
+                var overrides = await WorldPackQuestOverrides.PrepareAsync(conn, admin, docs);
+                await WorldPackBuildService.ValidateRowsAsync(conn, overrides.Install.Select(o => ("quest_template", WorldPackQuestOverrides.InstalledRow(o))));
+                foreach (var o in overrides.Install)
+                    foreach (var c in new[] { "PrevQuestId", "NextQuestInChain" })
+                        if (o.Row[c] is { } v && long.TryParse(WorldPackContent.Scalar(v), out long q) && q != 0
+                            && !docs.Any(d => d.Kind == "dbrow:quest_template" && d.DocKey.StartsWith(Math.Abs(q) + "|", StringComparison.Ordinal))
+                            && await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM quest_template WHERE entry = @q", new { q = Math.Abs(q) }) == 0)
+                            report.Findings.Add(new AuditFinding("C8", "error", $"quest override {o.Entry}", $"{c} {q} does not exist"));
+            }
+            catch (Exception ex) { report.Findings.Add(new AuditFinding("C0", "error", "quest overrides", ex.Message)); }
         }
         var audit = new WorldPackAudit(new WorldPackAudit.AuditInput
         {

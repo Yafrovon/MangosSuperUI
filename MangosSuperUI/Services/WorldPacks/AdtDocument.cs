@@ -1025,10 +1025,12 @@ public sealed class AdtDocument
     /// nLayers and sizeAlpha, appends the texture to MTEX once, and shifts the MCNK offsets after each splice. Chunks the
     /// paint does not reach stay byte-identical. Returns how many chunks changed.
     /// </summary>
-    public int PaintTexture(string texture, Func<float, float, bool> chunkNear, Func<float, float, float> amount)
+    public int PaintTexture(string texture, Func<float, float, bool> chunkNear, Func<float, float, float> amount, string? keepTexture = null)
     {
         var names = System.Text.Encoding.ASCII.GetString(_mtex).Split('\0', StringSplitOptions.RemoveEmptyEntries).ToList();
         int texIndex = names.FindIndex(n => string.Equals(n, texture, StringComparison.OrdinalIgnoreCase));
+        // A layer this paint must not evict when the chunk is full (a road's own shoulder); -1 = none.
+        int keepIndex = keepTexture is null ? -1 : names.FindIndex(n => string.Equals(n, keepTexture, StringComparison.OrdinalIgnoreCase));
         bool appended = texIndex < 0;
         if (appended) texIndex = names.Count;
         int changed = 0;
@@ -1070,7 +1072,7 @@ public sealed class AdtDocument
                 {
                     var w = TerrainPaint.PixelWorld(Col, Row, ix, iy, r, col);
                     return amount(w.X, w.Y);
-                })) continue;
+                }, keepIndex)) continue;
 
             var mcly = new byte[textures.Count * 16];
             var mcal = new byte[(textures.Count - 1) * 2048];

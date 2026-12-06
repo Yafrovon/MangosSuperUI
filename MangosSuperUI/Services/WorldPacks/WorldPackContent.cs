@@ -73,6 +73,8 @@ public static class WorldPackContent
             // "browse goods"/"train me" apply to menu-less creatures) — service NPCs need these rows.
             ["gossip_menu_option"] = (new[] { "menu_id", "id" }, "menu_id", GossipMenuBase),
             ["quest_template"] = (new[] { "entry", "patch" }, "entry", TemplateBase),
+            // A pack NPC's (or object's) own quest greeting (QUEST_TABLETOP.md §13 slice 5); stock greetings: text-override.
+            ["quest_greeting"] = (new[] { "entry", "type" }, "entry", TemplateBase),
             ["creature_questrelation"] = (new[] { "id", "quest" }, "quest", TemplateBase),
             ["creature_involvedrelation"] = (new[] { "id", "quest" }, "quest", TemplateBase),
             ["gameobject_questrelation"] = (new[] { "id", "quest" }, "quest", TemplateBase),
@@ -179,10 +181,13 @@ public static class WorldPackContent
         // A reserved NPC may retain its stock quests; a stock NPC may offer a reserved quest.
         // A relationship between two stock IDs remains outside pack ownership.
         bool npcRelation = table.Equals("creature_questrelation", StringComparison.OrdinalIgnoreCase) ||
-            table.Equals("creature_involvedrelation", StringComparison.OrdinalIgnoreCase);
+            table.Equals("creature_involvedrelation", StringComparison.OrdinalIgnoreCase) ||
+            // A pack exploration trigger (id >= AreaIdBase) may complete an overridden stock quest (QUEST_TABLETOP.md §13).
+            table.Equals("areatrigger_involvedrelation", StringComparison.OrdinalIgnoreCase);
         var npc = row["id"] ?? row.FirstOrDefault(kv => kv.Key.Equals("id", StringComparison.OrdinalIgnoreCase)).Value;
         bool ownedNpcRelation = npcRelation && npc is not null &&
-            uint.TryParse(Scalar(npc), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint npcId) && npcId >= TemplateBase;
+            uint.TryParse(Scalar(npc), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint npcId) &&
+            npcId >= (table.Equals("areatrigger_involvedrelation", StringComparison.OrdinalIgnoreCase) ? AreaIdBase : TemplateBase);
         if (ownedNpcRelation && (rangeValue is null ||
             !uint.TryParse(Scalar(rangeValue), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint questId) || questId == 0))
             throw new ArgumentException($"{table}.quest must be a positive quest ID.");

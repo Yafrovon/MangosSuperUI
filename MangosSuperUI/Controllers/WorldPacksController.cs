@@ -36,6 +36,10 @@ public class WorldPacksController : Controller
 
     // ── reads ──────────────────────────────────────────────────────────────
 
+    /// <summary>The World Packs overview page (Worldbuilding section; read-only).</summary>
+    [HttpGet]
+    public IActionResult Index() => View();
+
     [HttpGet]
     public Task<IActionResult> Packs() => Guard(async () => new
     {
@@ -55,6 +59,8 @@ public class WorldPacksController : Controller
         surfaceSculptSupported = true,
         // Path docs honour "grade" (false = follow the land) and paint "surface" textures (MSUIClient road painting).
         roadSurfaceSupported = true,
+        // ...and road looks: surface ragged/patchy/seed and a shoulder texture (MSUIClient road styles, 2026-11-15).
+        roadLookSupported = true,
         packs = await _store.ListPacksAsync(),
         placements = await _store.PlacementsAsync(null, mapId, includeDeleted: true),
         sculpt = await _store.SculptAsync(null, mapId, enabledOnly: true, includePackId),
@@ -281,6 +287,37 @@ public class WorldPacksController : Controller
                 if (it.Body is not null)
                     _ = WorldPackCoast.Read(new[] { new DocRow { Kind = "worldmap", DocKey = key, Body = it.Body.ToJsonString() } });
             }
+            else if (kind == "quest-reset")
+            {
+                // Characters' quest state reset at the next restarting publish (QUEST_TABLETOP.md §13.2, WorldPackQuestResets).
+                key = it.Key ?? (it.Body?["entry"] is { } e ? WorldPackContent.Scalar(e) : "");
+                if (it.Body is not null) key = WorldPackQuestResets.Parse(key, it.Body).Entry.ToString();
+                else if (!uint.TryParse(key, out uint qe) || qe == 0) throw new ArgumentException("deleting a quest reset needs its quest entry");
+            }
+            else if (kind == "text-override")
+            {
+                // A Blizzard line rewritten by the pack (QUEST_TABLETOP.md §13 slice 5, WorldPackTextOverrides).
+                key = it.Key ?? "";
+                if (it.Body is not null) key = WorldPackTextOverrides.Parse(key, it.Body).Key;
+                else if (!System.Text.RegularExpressions.Regex.IsMatch(key, "^(broadcast_text:[0-9]+|quest_greeting:[0-9]+:[01])$"))
+                    throw new ArgumentException("deleting a text rewrite needs its key (broadcast_text:<entry> or quest_greeting:<entry>:<type>)");
+            }
+            else if (kind == "spawn-override")
+            {
+                // A stock spawn moved by the pack (QUEST_TABLETOP.md §13 slice 4, WorldPackSpawnOverrides).
+                key = it.Key ?? (it.Body is not null ? $"{(string?)it.Body["table"] ?? "creature"}:{(it.Body["guid"] is { } g ? WorldPackContent.Scalar(g) : "")}" : "");
+                if (it.Body is not null) key = WorldPackSpawnOverrides.Parse(key, it.Body).Key;
+                else if (!System.Text.RegularExpressions.Regex.IsMatch(key, "^(creature|gameobject):[0-9]+$"))
+                    throw new ArgumentException("deleting a spawn move needs its key (creature:<guid> or gameobject:<guid>)");
+            }
+            else if (kind == "quest-override")
+            {
+                // A stock quest replaced under its own id (QUEST_TABLETOP.md §13, WorldPackQuestOverrides).
+                key = it.Key ?? (it.Body?["entry"] is { } e ? WorldPackContent.Scalar(e) : "");
+                if (it.Body is not null) key = WorldPackQuestOverrides.Parse(key, it.Body).Entry.ToString();
+                else if (!uint.TryParse(key, out uint qe) || qe == 0 || qe >= WorldPackContent.TemplateBase)
+                    throw new ArgumentException("deleting a quest override needs its stock quest entry");
+            }
             else if (kind == "npc-replacement")
             {
                 key = it.Body is not null ? WorldPackNpcReplacements.Parse(it.Body).SpawnGuid.ToString()
@@ -302,9 +339,17 @@ public class WorldPacksController : Controller
                     {
                         string texture = surface["texture"]?.ToString() ?? "";
                         float sw = (float?)surface["width"] ?? width;
-                        if (!texture.StartsWith("Tileset\\", StringComparison.OrdinalIgnoreCase) || !texture.EndsWith(".blp", StringComparison.OrdinalIgnoreCase) ||
-                            texture.Contains("..") || sw <= 0f || ((float?)surface["softEdge"] ?? 0f) < 0f)
+                        static bool StockGround(string t) => t.StartsWith("Tileset\\", StringComparison.OrdinalIgnoreCase) &&
+                            t.EndsWith(".blp", StringComparison.OrdinalIgnoreCase) && !t.Contains("..");
+                        if (!StockGround(texture) || sw <= 0f || ((float?)surface["softEdge"] ?? 0f) < 0f)
                             throw new ArgumentException("a path surface needs a stock ground texture (Tileset\\...\\Name.blp) and a positive width");
+                        float ragged = (float?)surface["ragged"] ?? 0f, patchy = (float?)surface["patchy"] ?? 0f;
+                        if (ragged < 0f || ragged > 20f || patchy < 0f || patchy > 1f)
+                            throw new ArgumentException("a path surface's ragged edge is 0-20 yards and its patchiness 0-1");
+                        if (surface["shoulder"] is System.Text.Json.Nodes.JsonObject shoulder &&
+                            (!StockGround(shoulder["texture"]?.ToString() ?? "") || ((float?)shoulder["extra"] ?? 0f) <= 0f ||
+                             ((float?)shoulder["softEdge"] ?? 0f) < 0f))
+                            throw new ArgumentException("a road shoulder needs a stock ground texture (Tileset\\...\\Name.blp) and a positive extra width");
                     }
                     if ((bool?)it.Body["grade"] == false && it.Body["surface"] is null)
                         throw new ArgumentException("a path that does not level the ground needs a surface texture");

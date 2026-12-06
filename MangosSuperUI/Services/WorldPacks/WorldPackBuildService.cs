@@ -192,6 +192,9 @@ public sealed class WorldPackBuildService
                 Log(s, $"preflight ERROR {f.Check} {f.Subject}: {f.Message}");
             if (pre.Findings.Any(f => f.Check == "C0" && f.Severity == "error"))
                 throw new InvalidOperationException("pre-flight: world-DB rows would be rejected (see C0) — nothing was built or installed");
+            // Quest guardrails (MSUIClient QUEST_TABLETOP.md §13.2): never publish a quest that is unreachable or uncompletable.
+            if (pre.Findings.Any(f => f.Check == "C8" && f.Severity == "error"))
+                throw new InvalidOperationException("pre-flight: a quest would be unreachable or uncompletable (see C8) — resolve it before publishing; nothing was built or installed");
 
             // ── 1. client patch ────────────────────────────────────────────────
             s.Phase = "patch";
@@ -262,16 +265,65 @@ public sealed class WorldPackBuildService
             s.RowsChanged = await ApplyDbRowsAsync(s);
 
             // ── 4. restart ─────────────────────────────────────────────────────
-            if (restartServer && (s.FilesInstalled > 0 || s.FilesRestored > 0 || s.RowsChanged > 0))
+            // Quest resets (characters' quest state) run only with mangosd stopped: the running server keeps quest progress
+            // in memory and would write it back over a reset made while holders are online.
+            List<WorldPackQuestResets.Request> resets;
+            try
+            {
+                using var admin = _db.Admin();
+                await admin.OpenAsync();
+                // All enabled docs: a reset is checked against the quest change it belongs to (same set as the pre-flight).
+                resets = await WorldPackQuestResets.PendingAsync(admin, await _store.DocsAsync(null, null, enabledOnly: true));
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+            {
+                // The pre-flight blocks this before anything is installed; should it slip through, never fail a publish
+                // whose content is already installed - the resets just stay pending.
+                Log(s, $"quest resets skipped (stay pending): {ex.Message}");
+                resets = new();
+            }
+            if (restartServer && (s.FilesInstalled > 0 || s.FilesRestored > 0 || s.RowsChanged > 0 || resets.Count > 0))
             {
                 s.Phase = "restart";
-                Log(s, "restarting mangosd so resident grids reload");
-                var r = await _process.RestartMangosdAsync();
-                Log(s, $"mangosd restart: {r.Trim()}");
+                if (resets.Count > 0)
+                {
+                    Log(s, $"stopping mangosd: {resets.Count} quest reset(s) run while no one is online");
+                    Log(s, $"mangosd stop: {(await _process.StopMangosdAsync()).Trim()}");
+                    try
+                    {
+                        // Only with the server really down: a live server writes its in-memory progress back over a reset.
+                        for (int i = 0; i < 30 && _process.GetMangosdStatus().IsRunning; i++) await Task.Delay(1000);
+                        if (_process.GetMangosdStatus().IsRunning)
+                            Log(s, "mangosd is still running after the stop: the quest resets stay pending (nothing removed)");
+                        else
+                        {
+                            using var chars = _db.Characters();
+                            await chars.OpenAsync();
+                            using var admin = _db.Admin();
+                            await admin.OpenAsync();
+                            int rows = await WorldPackQuestResets.ApplyAsync(chars, admin, resets, s.BuildId);
+                            foreach (var r in resets) Log(s, $"quest reset: quest {r.Entry} ({(r.Scope == "all" ? "everyone, turned-in included" : "dropped from quest logs")})");
+                            Log(s, $"quest resets: {rows} character quest row(s) removed");
+                        }
+                    }
+                    finally
+                    {
+                        Log(s, $"mangosd start: {(await _process.StartMangosdAsync()).Trim()}");
+                    }
+                }
+                else
+                {
+                    Log(s, "restarting mangosd so resident grids reload");
+                    var r = await _process.RestartMangosdAsync();
+                    Log(s, $"mangosd restart: {r.Trim()}");
+                }
                 s.ServerRestarted = true;
             }
             else if (!restartServer)
+            {
                 Log(s, "server restart skipped by request — new collision/navmesh loads with the next restart");
+                if (resets.Count > 0) Log(s, $"{resets.Count} quest reset(s) stay pending: they run only during a publish that restarts the server");
+            }
 
             await _store.RecordPublishedAsync(s.BuildId, publishedSculpt, publishedPlacements);
             await File.WriteAllTextAsync(NavHashPath, JsonSerializer.Serialize(fingerprints, Json));
@@ -476,11 +528,17 @@ WHERE id = @BuildId", new { s.Status, s.MpqSha1, s.MpqSize, log, s.BuildId });
         WorldPackSculptLayers.ApplySurface(built, surfaceSculpt);
         // Road surfaces last: texture only, after every height change (they never move ground). The same TerrainPaint
         // rule paints the client's live preview, so what the author saw is what ships.
-        foreach (var path in paths.Where(p => p.Surface is not null))
+        // Path-name order (ordinal): where two roads cross, the later name is on top - the order the preview paints in.
+        foreach (var path in paths.Where(p => p.Surface is not null).OrderBy(p => p.Name, StringComparer.Ordinal))
         {
             if (stock.ReadFile(path.Surface!.Texture) is null)
             {
                 Log(s, $"path {path.Name}: surface texture {path.Surface.Texture} is not in the game archives - not painted");
+                continue;
+            }
+            if (path.Surface.Shoulder is { } shoulder && stock.ReadFile(shoulder.Texture) is null)
+            {
+                Log(s, $"path {path.Name}: shoulder texture {shoulder.Texture} is not in the game archives - not painted");
                 continue;
             }
             foreach (var (col, row) in path.TouchedTiles())
@@ -1036,6 +1094,12 @@ WHERE id = @BuildId", new { s.Status, s.MpqSha1, s.MpqSize, log, s.BuildId });
         using var admin = _db.Admin();
         await admin.OpenAsync();
         var replacements = await WorldPackNpcReplacements.PrepareAsync(conn, admin, allDocs);
+        // Stock quest overrides: validated (one pack per quest, room at the override patch, columns) before any write.
+        var questOverrides = await WorldPackQuestOverrides.PrepareAsync(conn, admin, allDocs);
+        // Stock spawn moves: compare-and-swap checked before any write (a spawn changed outside the pack refuses).
+        var spawnMoves = await WorldPackSpawnOverrides.PrepareAsync(conn, admin, allDocs);
+        var textRewrites = await WorldPackTextOverrides.PrepareAsync(conn, admin, allDocs);
+        await ValidateRowsAsync(conn, questOverrides.Install.Select(o => ("quest_template", WorldPackQuestOverrides.InstalledRow(o))));
         // Restore stock spawn links before deleting the reserved templates they used.
         changed += await WorldPackNpcReplacements.ApplyAsync(conn, admin, replacements.Where(r => r.Restore));
         await _store.SetInstalledRowsAsync(desired.Select(kv => (kv.Key.tbl, kv.Key.key, kv.Value.pack))
@@ -1068,6 +1132,16 @@ WHERE id = @BuildId", new { s.Status, s.MpqSha1, s.MpqSize, log, s.BuildId });
         await tx.CommitAsync();
         // Reserved templates and their services exist before a stock spawn points to them.
         changed += await WorldPackNpcReplacements.ApplyAsync(conn, admin, replacements.Where(r => !r.Restore));
+        // Overrides last: they may name pack creatures, items and quests written above.
+        changed += await WorldPackQuestOverrides.ApplyAsync(conn, admin, questOverrides);
+        changed += await WorldPackSpawnOverrides.ApplyAsync(conn, admin, spawnMoves);
+        changed += await WorldPackTextOverrides.ApplyAsync(conn, admin, textRewrites);
+        if (textRewrites.Count > 0)
+            Log(s, $"text rewrites: {textRewrites.Count(t => !t.Restore)} written, {textRewrites.Count(t => t.Restore)} restored to the original line");
+        if (spawnMoves.Count > 0)
+            Log(s, $"spawn moves: {spawnMoves.Count(m => !m.Restore)} placed, {spawnMoves.Count(m => m.Restore)} restored to their original place");
+        if (questOverrides.Install.Count + questOverrides.Remove.Count > 0)
+            Log(s, $"quest overrides: {questOverrides.Install.Count} installed at patch {WorldPackQuestOverrides.OverridePatch}, {questOverrides.Remove.Count} removed (stock rows restored)");
         await _store.SetInstalledRowsAsync(desired.Select(kv => (kv.Key.tbl, kv.Key.key, kv.Value.pack)));
         Log(s, $"world DB: {desired.Count} pack row(s) written, {previous.Count(r => !desired.ContainsKey(r))} removed");
         return changed;
