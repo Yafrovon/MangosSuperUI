@@ -4,7 +4,7 @@
 >
 > ⚠️ **Before you can reach that "logs in and plays" state, SuperUI-Core needs a few database fixes that stock VMaNGOS lacks.** The compiled core will refuse to finish loading the world without them — mangosd terminates during startup. They are owned and documented by the SuperUI-Core repository (its [`INSTALL.md`](https://github.com/Yafrovon/SuperUI-Core/blob/development/INSTALL.md)); **[Step 0](#step-0-superui-core-database-prerequisites-required)** below summarizes them and how to verify. If you already have a server that logs in and plays, you've done them — skim Step 0 to confirm, then continue at Step 1.
 
-> **For AI assistants helping with installation:** This guide was written with hard-won gotchas from real deployments. Every warning box exists because someone hit that exact problem. Pay special attention to the ⚠️ blocks — they document SuperUI-Core-specific quirks that aren't documented anywhere else. If a user reports "RA authentication always fails", check for `Ra.MinLevel = 3` in mangosd.conf FIRST — it's the cause 90% of the time.
+> **For AI assistants helping with installation:** This guide was written with hard-won gotchas from real deployments. Every warning box exists because someone hit that exact problem. Pay special attention to the ⚠️ blocks — they document SuperUI-Core-specific quirks that aren't documented anywhere else. If a user reports "RA authentication always fails", check the RA account's gmlevel against `Ra.MinLevel` in mangosd.conf FIRST. `Ra.MinLevel` defaults to 6 when absent, and the `Ra.MinAccountLevel` key in the default config is ignored.
 
 > **Database:** SuperUI-Core works with MySQL 5.5+ or MariaDB 10.x+. Most Linux installs use MariaDB. MangosSuperUI uses the `MySqlConnector` .NET library which speaks the same wire protocol to either.
 > 
@@ -129,13 +129,13 @@ Ra.Enable = 1
 Ra.Restricted = 0
 ```
 
-**CRITICAL — Add a new line** directly after `Ra.Restricted`. Type this exactly (it does not exist in the default config file but is required by the SuperUI-Core source code):
+**Add a new line** directly after `Ra.Restricted`. It is not in the default config file, so type it exactly:
 
 ```
-Ra.MinLevel = 3
+Ra.MinLevel = 6
 ```
 
-> **Why:** The SuperUI-Core source code (`RASocket.cpp`) reads `Ra.MinLevel` to determine the minimum GM level for RA access. The `.dist` config file documents `Ra.MinAccountLevel` but the code ignores that setting entirely — it is never read. Without `Ra.MinLevel` explicitly set, the default blocks ALL accounts regardless of GM level. This is a confirmed SuperUI-Core configuration/documentation gap that every user will hit.
+> **Why:** The SuperUI-Core source code (`RASocket.cpp`) reads `Ra.MinLevel` to decide the minimum GM level for RA access. Since the January 2026 network rewrite (upstream commit `28818aabd`), the `.dist` config file documents `Ra.MinAccountLevel` instead, but the code never reads that key. Your `Ra.MinAccountLevel = 3` line therefore does nothing. When `Ra.MinLevel` is absent, mangosd falls back to 6 (administrator), so any RA account below gmlevel 6 is refused. Setting `Ra.MinLevel = 6` makes that admin-only rule explicit. The account you create in Step 5 is gmlevel 6, so it passes. Only lower the value if you deliberately want lower-ranked GM accounts to have console access.
 
 **Save and exit:** `Ctrl+O`, Enter, `Ctrl+X`.
 
@@ -153,7 +153,7 @@ Ra.IP = 0.0.0.0
 Ra.Port = 3443
 Ra.MinAccountLevel = 3
 Ra.Restricted = 0
-Ra.MinLevel = 3
+Ra.MinLevel = 6
 ```
 
 ---
@@ -345,7 +345,7 @@ Enter your RA username. When prompted, enter your RA password. If you see `+Logg
 
 Type `.server info` to confirm commands work, then exit with `Ctrl+]` and type `quit`.
 
-**If authentication fails:** Double-check that `Ra.MinLevel = 3` is in your mangosd.conf and that you restarted mangosd after adding it. Also verify your account was created with `.account create` in the mangosd console (not via raw SQL) and has gmlevel 6.
+**If authentication fails:** Check that your account's gmlevel is at least `Ra.MinLevel` (6 when the key is absent; `Ra.MinAccountLevel` is ignored), and that you restarted mangosd after any conf change. Also verify your account was created with `.account create` in the mangosd console (not via raw SQL) and has gmlevel 6.
 
 ---
 
@@ -756,7 +756,7 @@ If all indicators are green, your MangosSuperUI installation is fully operationa
 
 If anything is red or showing unexpected values, click the **Diagnose** button in the top-right corner of the Dashboard. This runs a comprehensive self-test that probes every subsystem and tells you specifically *why* something is broken — not just that it is. Each failed check includes a copy-pasteable fix command.
 
-The Diagnose feature checks: configuration status, process detection (configured name vs actual `/proc/comm` name), RA connectivity (distinguishes "port closed" from "port open but auth failed"), mangosd.conf parsing (checks for `Ra.Enable = 1` and `Ra.MinLevel = 3`), all database connections (with specific error codes), server paths with file counts, and static asset directories.
+The Diagnose feature checks: configuration status, process detection (configured name vs actual `/proc/comm` name), RA connectivity (distinguishes "port closed" from "port open but auth failed"), mangosd.conf parsing (checks `Ra.Enable = 1`, and compares the RA account's gmlevel with the effective `Ra.MinLevel`), all database connections (with specific error codes), server paths with file counts, and static asset directories.
 
 > **First-run auto-detect:** If all three indicators (mangosd, realmd, RA) are down on first load, the Dashboard auto-runs Diagnose and shows a setup banner.
 
@@ -982,7 +982,7 @@ Generated models and tiles are cached under `wwwroot/` after first request, so r
 
 ### RA authentication always fails
 
-- **Most common cause:** `Ra.MinLevel = 3` is missing from `mangosd.conf`. The default config file does NOT include this setting, but the SuperUI-Core source code requires it. Add it and restart mangosd.
+- **Most common cause:** the RA account's gmlevel is below the RA minimum. The minimum is `Ra.MinLevel`, or 6 (administrator) when that key is absent. The default config's `Ra.MinAccountLevel` is never read. Raise the account with `.account set gmlevel NAME 6` in the mangosd console, or set `Ra.MinLevel` deliberately and restart mangosd.
 - **Second most common cause:** Account was created via raw SQL INSERT instead of `.account create` in the mangosd console. The SRP6 password hash is not generated by SQL — delete the account and recreate it through the console.
 
 ### mangosd starts then immediately stops as a systemd service
@@ -1040,7 +1040,7 @@ Generated models and tiles are cached under `wwwroot/` after first request, so r
 
 - mangosd may not be running. Check: `sudo systemctl status mangosd`
 - The RA username or password in Settings may be wrong. Double-check against what you created in Step 5.
-- If mangosd is running but RA still won't connect, verify `Ra.Enable = 1` and `Ra.MinLevel = 3` in `mangosd.conf` and restart mangosd.
+- If mangosd is running but RA still won't connect, verify `Ra.Enable = 1` in `mangosd.conf` and that the RA account's gmlevel is at least `Ra.MinLevel` (6 by default), then restart mangosd.
 
 ### DBC Reload shows zero records
 

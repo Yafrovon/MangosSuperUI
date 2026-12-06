@@ -743,6 +743,11 @@ public class BotBridgeService : BackgroundService
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
 
+    // The loopback port the C++ AiBotAI clients connect to. "BotBridge:ListenPort" lets a second world
+    // (the BWL Lab, shared_docs/BWL_LAB_HANDOFF.md) run its own web app beside the live one; the default
+    // 3444 matches mangosd's SuperUi.BridgePort default, so an appsettings without the key behaves as before.
+    private readonly int _listenPort = 3444;
+
     public BotBridgeService(
         ILogger<BotBridgeService> logger,
         IHubContext<BotBridgeHub> hub,
@@ -750,6 +755,7 @@ public class BotBridgeService : BackgroundService
     {
         _logger = logger;
         _hub = hub;
+        _listenPort = configuration?.GetValue<int?>("BotBridge:ListenPort") ?? 3444;
         int intervalMs = Math.Clamp(
             configuration?.GetValue<int?>("BotBridge:StateBatchPublishIntervalMs")
                 ?? DefaultStateBatchPublishIntervalMs,
@@ -884,7 +890,7 @@ public class BotBridgeService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        _listener = new TcpListener(IPAddress.Loopback, 3444);
+        _listener = new TcpListener(IPAddress.Loopback, _listenPort);
         try
         {
             _listener.Start();
@@ -892,15 +898,15 @@ public class BotBridgeService : BackgroundService
         catch (SocketException ex)
         {
             CircuitTrace.Hit(0, "bridge: port 3444 busy, bridge disabled for this instance");
-            // Another instance (e.g. the WSL-hosted server stack) already owns 3444. Losing the
+            // Another instance (e.g. the WSL-hosted server stack) already owns the port. Losing the
             // bridge only means bots can't connect to THIS instance — that must not take down the
             // whole host (BackgroundServiceExceptionBehavior is StopHost).
             _logger.LogError(
-                "BotBridge: cannot listen on 127.0.0.1:3444 ({Message}) — another instance is likely running; bridge disabled for this instance",
-                ex.Message);
+                "BotBridge: cannot listen on 127.0.0.1:{Port} ({Message}) — another instance is likely running; bridge disabled for this instance",
+                _listenPort, ex.Message);
             return;
         }
-        _logger.LogInformation("BotBridge TCP listener started on 127.0.0.1:3444");
+        _logger.LogInformation("BotBridge TCP listener started on 127.0.0.1:{Port}", _listenPort);
 
         using var publisherCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         Task statePublisher = PublishStateBatchesAsync(publisherCts.Token);

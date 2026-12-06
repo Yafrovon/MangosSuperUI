@@ -353,8 +353,9 @@ public class HomeController : Controller
                         // Port open but not authenticated — likely auth failure
                         raStatus = "warning";
                         raDetail = $"Port {ra.Port} is open but RA not authenticated. Possible causes: wrong password, "
-                            + "Ra.MinLevel not set in mangosd.conf, or account created via SQL instead of console.";
-                        raFix = "Verify: 1) Ra.MinLevel = 3 exists in mangosd.conf (not just Ra.MinAccountLevel). "
+                            + "account gmlevel below the RA minimum (see the mangosd.conf: Ra.MinLevel check), "
+                            + "or account created via SQL instead of console.";
+                        raFix = "Verify: 1) The account's gmlevel is at least Ra.MinLevel (6 when the key is absent). "
                             + "2) Account was created via '.account create' in the mangosd console (not raw SQL). "
                             + "3) Username/password match exactly.";
                     }
@@ -533,21 +534,7 @@ public class HomeController : Controller
             try
             {
                 var confText = System.IO.File.ReadAllText(vm.MangosdConfPath);
-                var hasRaMinLevel = confText.Contains("Ra.MinLevel", StringComparison.OrdinalIgnoreCase)
-                    && !confText.Contains("#Ra.MinLevel", StringComparison.OrdinalIgnoreCase);
-
-                if (!hasRaMinLevel)
-                {
-                    checks.Add(new DiagnosticCheck
-                    {
-                        Category = "config",
-                        Name = "mangosd.conf: Ra.MinLevel",
-                        Status = "error",
-                        Detail = "Ra.MinLevel is missing from mangosd.conf. RA authentication will always fail without it.",
-                        Fix = "Add 'Ra.MinLevel = 3' to mangosd.conf (after Ra.Restricted) and restart mangosd. "
-                            + "The config documents Ra.MinAccountLevel but the VMaNGOS code reads Ra.MinLevel — this is a known gap."
-                    });
-                }
+                checks.Add(await CheckRaMinLevelAsync(confText, ra.Username, raIsDefault));
 
                 var hasRaEnabled = System.Text.RegularExpressions.Regex.IsMatch(confText, @"^Ra\.Enable\s*=\s*1",
                     System.Text.RegularExpressions.RegexOptions.Multiline);
@@ -693,6 +680,90 @@ public class HomeController : Controller
                 overallStatus = errorCount > 0 ? "error" : warnCount > 0 ? "warning" : "ok"
             }
         });
+    }
+
+    // VMaNGOS RASocket::HandleInput_GotUsername reads ONLY "Ra.MinLevel", defaulting to
+    // SEC_ADMINISTRATOR (6) when absent; mangosd.conf.dist documents "Ra.MinAccountLevel",
+    // which nothing reads. So a missing key is not an error: it means admin-only RA. The real
+    // question is whether the configured RA account clears the effective minimum.
+    private const int RaDefaultMinLevel = 6; // AccountTypes::SEC_ADMINISTRATOR
+
+    private async Task<DiagnosticCheck> CheckRaMinLevelAsync(string confText, string? raUsername, bool raIsDefault)
+    {
+        const string name = "mangosd.conf: Ra.MinLevel";
+        var opts = System.Text.RegularExpressions.RegexOptions.Multiline
+                 | System.Text.RegularExpressions.RegexOptions.IgnoreCase;
+
+        // Last uncommented assignment wins, matching the VMaNGOS config loader.
+        var minMatches = System.Text.RegularExpressions.Regex.Matches(confText,
+            @"^[ \t]*Ra\.MinLevel[ \t]*=[ \t]*""?(\d+)""?", opts);
+        int? configured = minMatches.Count > 0 ? int.Parse(minMatches[^1].Groups[1].Value) : null;
+        int effective = configured ?? RaDefaultMinLevel;
+
+        var ignoredKey = System.Text.RegularExpressions.Regex.Match(confText,
+            @"^[ \t]*Ra\.MinAccountLevel[ \t]*=[ \t]*""?(\d+)""?", opts);
+        string ignoredNote = ignoredKey.Success && configured is null
+            ? $" Ra.MinAccountLevel = {ignoredKey.Groups[1].Value} is present but VMaNGOS never reads it."
+            : "";
+        string source = configured is null
+            ? $"Ra.MinLevel not set, so mangosd uses its default of {RaDefaultMinLevel} (administrator)."
+            : $"Ra.MinLevel = {configured}.";
+
+        // Look up the RA account's security the way mangosd does (AccountMgr::LoadAccountData):
+        // account_access rows for this realm or all realms (-1); no row means SEC_PLAYER (0).
+        // Null when RA is not configured, the account does not exist, or the lookup fails.
+        var realmMatch = System.Text.RegularExpressions.Regex.Match(confText,
+            @"^[ \t]*RealmID[ \t]*=[ \t]*""?(\d+)""?", opts);
+        int realmId = realmMatch.Success ? int.Parse(realmMatch.Groups[1].Value) : 1;
+
+        int? accountLevel = null;
+        var realmdConnStr = _config.GetConnectionString("Realmd");
+        if (!raIsDefault && !string.IsNullOrWhiteSpace(raUsername) && !string.IsNullOrEmpty(realmdConnStr))
+        {
+            try
+            {
+                using var conn = new MySqlConnector.MySqlConnection(realmdConnStr);
+                accountLevel = await conn.ExecuteScalarAsync<int?>(@"
+                    SELECT COALESCE(MAX(aa.gmlevel), 0)
+                      FROM account a
+                      LEFT JOIN account_access aa ON aa.id = a.id AND aa.RealmID IN (-1, @realm)
+                     WHERE UPPER(a.username) = UPPER(@u)
+                     GROUP BY a.id
+                     LIMIT 1",
+                    new { u = raUsername, realm = realmId });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Diagnose: RA account gmlevel lookup failed");
+            }
+        }
+
+        if (accountLevel is int lvl && lvl < effective)
+        {
+            return new DiagnosticCheck
+            {
+                Category = "config",
+                Name = name,
+                Status = "error",
+                Detail = $"RA account '{raUsername}' has gmlevel {lvl}, below the RA minimum {effective}. {source}{ignoredNote}",
+                Fix = $"Raise the account in the mangosd console (.account set gmlevel {raUsername} {effective}), "
+                    + $"or set 'Ra.MinLevel = {lvl}' in mangosd.conf and restart mangosd."
+            };
+        }
+
+        string accountNote = accountLevel is int ok
+            ? $" RA account '{raUsername}' has gmlevel {ok}, which clears it."
+            : "";
+        return new DiagnosticCheck
+        {
+            Category = "config",
+            Name = name,
+            Status = "ok",
+            Detail = $"RA requires gmlevel ≥ {effective}. {source}{accountNote}{ignoredNote}",
+            Fix = configured is null
+                ? $"Optional: add 'Ra.MinLevel = {RaDefaultMinLevel}' to mangosd.conf to make the default explicit."
+                : null
+        };
     }
 
     private static void CheckPath(List<DiagnosticCheck> checks, string name, string? path,
