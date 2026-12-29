@@ -73,6 +73,11 @@ public static class GroupCoordinator
     // actually cleared doesn't immediately re-open a fresh window the very next tick.
     private const double GroupVendorWindowCapSec = 180;
     private const double GroupVendorCooldownSec = 300;
+    // The window lasts three minutes, so a supply stop must lie within a good two minutes' walk.
+    private const float SupplyWindowYards = 800f;
+    private const int SupplyPathLevels = 5;
+    private static readonly TimeSpan SupplyTripEvery = TimeSpan.FromMinutes(20);
+    private static readonly TimeSpan SupplySearchEvery = TimeSpan.FromMinutes(5);
 
     // ── Instrumentation (logic-neutral): make the decider SAY which door it took. ──
     // One [GROUP] line per group on a phase CHANGE, plus a ~15s heartbeat while parked in a
@@ -183,13 +188,14 @@ public static class GroupCoordinator
                 }
 
             // Need >=2 PRESENT members to act as a team; otherwise leave None (solo).
-            if (members.Count < 2)
+            if (members.Count < 2 && (members.Count == 0 || group.Plan.Dungeon == null))   // on a visit the first one back waits for the others
             {
                 CircuitTrace.Hit(members.Count == 1 ? members[0].Guid : 0, "group: sub-quorum, members stay solo", members.Count);
                 continue;
             }
 
-            int anchorGuid = ElectAnchor(members);
+            // In a dungeon everybody follows the one who opens the fights.
+            int anchorGuid = group.Plan.Dungeon is { } visit && members.Any(m => m.Guid == visit.TankGuid) ? visit.TankGuid : ElectAnchor(members);
 
             // ── Combat seam (focus-fire): every member assists the anchor's live victim. ──
             var combat = CombatDirective.Assist(anchorGuid);
@@ -243,6 +249,7 @@ public static class GroupCoordinator
                     d.X, d.Y, d.Z, d.Map, 0, d.QuestId, d.Slot));   // killCount 0 = indefinite (coordinator gate owns completion)
                 break;
             case GroupPhase.GroupDefend:
+            case GroupPhase.Errand:
                 CircuitTrace.Hit(ctx.Guid, "group: held mirrors defensive stand");
                 // Axiom 2 hardened: passive guard at the point. Objective.Hold is never reconciled
                 // (a C++ Idle echo is the CORRECT state here), so the reconcile can't re-issue
@@ -313,7 +320,7 @@ public static class GroupCoordinator
     // ────────────────────────────────────────────────────────────────────────
     // The phase machine. Returns the single GroupOrder to stamp on every member.
     // ────────────────────────────────────────────────────────────────────────
-    private static GroupOrder DriveGroup(
+    internal static GroupOrder DriveGroup(
         GroupPlan plan, List<BotContext> members, int anchorGuid,
         QuestGraphLoader quests, ZoneSafetyMap safety, CreatureSpawnLoader spawns, QuestPlanner questPlanner,
         ZoneDataLoader zoneData)
@@ -325,13 +332,15 @@ public static class GroupCoordinator
         // tick, before any branch, so deaths are counted no matter which phase they land in.
         TrackDeaths(plan, members, anchor, anchorGuid, prevPhase);
 
+        if (plan.Dungeon is { } visit) return DriveDungeon(plan, visit, members, anchor, prevPhase);
+
         // ── Peel preemption (§4) ──
         // A peeled (recovering) member: the REST hold on the same target at the anchor. The
         // recovering member's own GoalSelector routes it to Maintenance/Training regardless of
         // this stamp (recovery/upkeep-first is non-negotiable, §4) -- so stamping HoldAtAnchor on
         // all is correct. AnyRecovering catches death, a vendor/repair errand, AND a training trip
         // (§4) -- any of the three means this member is off running its OWN planner right now.
-        if (AnyRecovering(members))
+        if (AnyRecovering(members, DateTime.UtcNow))
         {
             CircuitTrace.Hit(anchorGuid, "group: member recovering, peel protocol");
             var peeled = string.Join(",", members
@@ -353,14 +362,29 @@ public static class GroupCoordinator
             {
                 CircuitTrace.Hit(deadMember.Guid, "group: defend at dead member's corpse");
                 var cp = new Vec4(
-                    MathF.Round(deadMember.Pos.X / 5f) * 5f,
-                    MathF.Round(deadMember.Pos.Y / 5f) * 5f,
-                    deadMember.Pos.Z, deadMember.MapId);
+                    deadMember.ObservedBody == null ? MathF.Round(deadMember.FallenAt.X / 5f) * 5f : Even(deadMember, deadMember.FallenAt.X),   // a running ghost: not a new order with each step
+                    deadMember.ObservedBody == null ? MathF.Round(deadMember.FallenAt.Y / 5f) * 5f : Even(deadMember, deadMember.FallenAt.Y),   // a running ghost: not a new order with each step
+                    deadMember.FallenAt.Z, deadMember.FallenAt.Map);   // under normal rules the body, not the ghost that runs to it
+                // Three deaths in five minutes: that place is lost. Whoever still lives waits where it is quiet, the fallen come there. The way back to the
+                // bodies cost the Horde party its next six members (Dec 28, 2026, 19:57 to 20:01, FAULTS 158).
+                string what = $"defend corpse member={deadMember.Guid}";
+                if (anchor.NormalRules && (plan.RetreatPending || plan.RecentDeaths.Count >= MeatGrinderDeaths || plan.RetreatUntil is DateTime until && DateTime.UtcNow < until))
+                {
+                    if (plan.WaitAt is not { } kept || plan.Fell.Any(f => f.At.Map == kept.Map && Dist2(f.At.X, f.At.Y, kept.X, kept.Y) < 150f))
+                        plan.WaitAt = RefugeOf(plan, members, anchor, zoneData);
+                    if (plan.WaitAt is { } quiet)
+                    {
+                        CircuitTrace.Hit(deadMember.Guid, "group: beaten, waiting for the fallen at a quiet place");
+                        cp = quiet;
+                        what = $"beaten, waits for member={deadMember.Guid}";
+                    }
+                }
+                else plan.WaitAt = null;
                 plan.GrindPoint = cp;
                 plan.HasGrindPoint = true;
                 plan.SetPhase(GroupPhase.GroupDefend);
                 Emit(anchorGuid, prevPhase, GroupPhase.GroupDefend,
-                    $"DOOR1 defend corpse member={deadMember.Guid} @({cp.X:F0},{cp.Y:F0}) recovering={peeled}", members);
+                    $"DOOR1 {what} @({cp.X:F0},{cp.Y:F0}) recovering={peeled}", members);
                 return GroupOrder.DefendAt(anchorGuid, cp);
             }
 
@@ -375,7 +399,8 @@ public static class GroupCoordinator
                 CircuitTrace.Hit(healingMember.Guid, "group: guard the healing member");
                 Vec4 hp;
                 if (plan.HasGrindPoint
-                    && (plan.Phase == GroupPhase.GroupDefend || plan.Phase == GroupPhase.GroupGrind))
+                    && (plan.Phase == GroupPhase.GroupDefend || plan.Phase == GroupPhase.GroupGrind)
+                    && !(anchor.NormalRules && plan.WaitAt == null && RoseElsewhere(healingMember.Pos, healingMember.MapId, plan.GrindPoint)))
                 {
                     CircuitTrace.Hit(healingMember.Guid, "group: guard keeps memoized point");
                     hp = plan.GrindPoint;
@@ -384,8 +409,8 @@ public static class GroupCoordinator
                 {
                     CircuitTrace.Hit(healingMember.Guid, "group: guard at healing member position");
                     hp = new Vec4(
-                        MathF.Round(healingMember.Pos.X / 5f) * 5f,
-                        MathF.Round(healingMember.Pos.Y / 5f) * 5f,
+                        Even(healingMember, healingMember.Pos.X),
+                        Even(healingMember, healingMember.Pos.Y),
                         healingMember.Pos.Z, healingMember.MapId);
                 }
                 plan.GrindPoint = hp;
@@ -417,28 +442,47 @@ public static class GroupCoordinator
         {
             CircuitTrace.Hit(anchorGuid, "group: meat-grinder retreat consumed");
             plan.RetreatPending = false;
-            if (plan.HasLastSafePoint)
+            if (anchor.NormalRules) plan.WaitAt ??= RefugeOf(plan, members, anchor, zoneData);
+            if (plan.HasLastSafePoint || plan.WaitAt != null)
             {
                 CircuitTrace.Hit(anchorGuid, "group: retreat begins toward safe point");
-                plan.RetreatUntil = DateTime.UtcNow.AddSeconds(RetreatHoldSec);
+                plan.RetreatTo = anchor.NormalRules ? plan.WaitAt ?? plan.FallBackTo(DateTime.UtcNow) : plan.LastSafePoint;
+                plan.WaitAt = null;
+                float back = Dist2(anchor.Pos.X, anchor.Pos.Y, plan.RetreatTo.X, plan.RetreatTo.Y);
+                plan.RetreatUntil = DateTime.UtcNow.AddSeconds(RetreatHoldSec + (anchor.NormalRules ? back / 5f : 0f));
                 EmitForce(anchorGuid, prevPhase, GroupPhase.GroupGrind,
-                    $"MEAT-GRINDER retreat begins -> ({plan.LastSafePoint.X:F0},{plan.LastSafePoint.Y:F0}) for {RetreatHoldSec}s", members);
+                    $"MEAT-GRINDER retreat begins -> ({plan.RetreatTo.X:F0},{plan.RetreatTo.Y:F0}), {back:F0} yd back, for {RetreatHoldSec}s", members);
             }
         }
         if (plan.RetreatUntil is DateTime ru)
         {
             CircuitTrace.Hit(anchorGuid, "group: retreat window standing");
-            if (DateTime.UtcNow < ru && plan.HasLastSafePoint)
+            if (DateTime.UtcNow < ru && (plan.HasLastSafePoint || anchor.NormalRules))
             {
                 CircuitTrace.Hit(anchorGuid, "group: retreat holds at safe point", (ru - DateTime.UtcNow).TotalSeconds);
-                plan.GrindPoint = plan.LastSafePoint;
+                plan.GrindPoint = plan.RetreatTo;
                 plan.HasGrindPoint = true;
                 plan.SetPhase(GroupPhase.GroupGrind);
                 Emit(anchorGuid, prevPhase, GroupPhase.GroupGrind,
-                    $"retreat {(int)(ru - DateTime.UtcNow).TotalSeconds}s -> regroup @({plan.LastSafePoint.X:F0},{plan.LastSafePoint.Y:F0})", members);
-                return GroupOrder.GrindAt(anchorGuid, plan.LastSafePoint);
+                    $"retreat {(int)(ru - DateTime.UtcNow).TotalSeconds}s -> regroup @({plan.RetreatTo.X:F0},{plan.RetreatTo.Y:F0})", members);
+                return GroupOrder.GrindAt(anchorGuid, plan.RetreatTo);
             }
             plan.RetreatUntil = null;   // hold elapsed — resume normal planning below
+        }
+
+        if (anchor.NormalRules && RejoinAt(plan, members, DateTime.UtcNow) is { } lost)
+        {
+            CircuitTrace.Hit(anchorGuid, "group: torn apart, back to those left behind");
+            if (prevPhase == GroupPhase.GroupVendor)
+            {
+                CircuitTrace.Hit(anchorGuid, "group: the shopping waits until we are together");
+                plan.ClearVendorTarget();
+                plan.NextSupplyTripUtc = DateTime.UtcNow;
+            }
+            plan.SetPhase(GroupPhase.GroupDefend);
+            Emit(anchorGuid, prevPhase, GroupPhase.GroupDefend, $"torn apart, meeting @({lost.X:F0},{lost.Y:F0}) "
+                + string.Join(",", members.Select(m => $"{m.Guid}:{Dist2(m.Pos.X, m.Pos.Y, lost.X, lost.Y):F0}yd")), members);
+            return GroupOrder.DefendAt(anchorGuid, lost);
         }
 
         // ── Group-gated training window (§4) ──
@@ -459,7 +503,26 @@ public static class GroupCoordinator
         // an immediate trip on tick one). This composes for free with the L1 case specifically: a
         // seeded baseline is always >= 1, so the gate (baseline+2) can never be satisfied by a L1
         // member -- no separate "skip at level 1" special-case needed.
-        if (plan.TrainBaselineLevel == 0)
+        if (members.All(m => m.NormalRules))
+        {
+            var (town, open) = ToSchool(plan, members, DateTime.UtcNow, School);
+            if (town is { } place)
+            {
+                CircuitTrace.Hit(anchorGuid, "group: together to the town with the trainers");
+                plan.SetPhase(GroupPhase.GroupDefend);
+                Emit(anchorGuid, prevPhase, GroupPhase.GroupDefend, $"to school together @({place.X:F0},{place.Y:F0}) for "
+                    + string.Join(",", members.Where(m => CanLearn(m, DateTime.UtcNow)).Select(m => m.Guid)), members);
+                return GroupOrder.DefendAt(anchorGuid, place);
+            }
+            if (open)
+            {
+                CircuitTrace.Hit(anchorGuid, "group: enough of them can pay for a lesson, train window opens");
+                plan.SetPhase(GroupPhase.GroupTrain);
+                Emit(anchorGuid, prevPhase, GroupPhase.GroupTrain, $"train-window open for {string.Join(",", members.Where(m => CanLearn(m, DateTime.UtcNow)).Select(m => m.Guid))}", members);
+                return GroupOrder.Train(anchorGuid, plan.LatchedObjective);
+            }
+        }
+        else if (plan.TrainBaselineLevel == 0)
         {
             CircuitTrace.Hit(anchorGuid, "group: train baseline first seed");
             plan.TrainBaselineLevel = members.Min(m => m.Level);
@@ -468,7 +531,7 @@ public static class GroupCoordinator
         // Every present member must have cleared TrainBaselineLevel + GroupTrainLevelGap; if nobody
         // actually owes a visit (HasUnlearnedSpells) the level bar is met for nothing to do, so just
         // advance the baseline without forcing a trip.
-        if (members.All(m => m.Level >= plan.TrainBaselineLevel + GroupTrainLevelGap))
+        if (!members.All(m => m.NormalRules) && members.All(m => m.Level >= plan.TrainBaselineLevel + GroupTrainLevelGap))
         {
             CircuitTrace.Hit(anchorGuid, "group: train level bar cleared", plan.TrainBaselineLevel);
             if (members.Any(m => m.Identity is { HasUnlearnedSpells: true }))
@@ -518,7 +581,10 @@ public static class GroupCoordinator
         //     cools down (GroupVendorCooldownSec) so a member whose need hasn't actually cleared can't
         //     re-open a fresh window on the very next tick — the same amnesiac-retry shape the cap
         //     exists to break.
-        bool anyNeedsVendor = members.Any(m => m.Durability < GroupDurabilityVendorThreshold || m.FreeSlots <= 0);
+        // 2026-12-27: under normal rules the party also goes shopping together. The Core buys by itself once they
+        // stand at the counter; the window closes when everybody has what this merchant can give, or at the cap.
+        bool gearOrBags = members.Any(m => m.RepairDueBelow(GroupDurabilityVendorThreshold) || m.FreeSlots <= 0);
+        bool anyNeedsVendor = gearOrBags || plan.SupplyTrip && members.Any(m => m.NormalRules && zoneData.Sells(plan.VendorNpcEntry, m));
         bool vendorOnCooldown = plan.VendorWindowCooldownUntil is DateTime cd && DateTime.UtcNow < cd;
 
         if (prevPhase == GroupPhase.GroupVendor && plan.VendorNpcEntry != 0)
@@ -545,12 +611,34 @@ public static class GroupCoordinator
             plan.ClearVendorTarget();
         }
 
-        if (anyNeedsVendor && !vendorOnCooldown)
+        if (!gearOrBags && !vendorOnCooldown && DateTime.UtcNow >= plan.NextSupplyTripUtc
+            && members.Any(m => m.NormalRules && m.Shops) && !members.Any(m => m.InCombat))
+        {
+            CircuitTrace.Hit(anchorGuid, "group: supplies run low, looking for a merchant");
+            var supplier = zoneData.SupplyVendor(anchor, members, v => Dist2(v.X, v.Y, anchor.Pos.X, anchor.Pos.Y) <= SupplyWindowYards
+                && safety.GetMaxCreatureLevelOnPath(anchor.MapId, anchor.Pos.X, anchor.Pos.Y, v.X, v.Y,
+                    ZoneSafetyMap.TeamFromFaction(anchor.Identity?.Faction)) <= members.Min(m => m.Level) + SupplyPathLevels);
+            plan.NextSupplyTripUtc = DateTime.UtcNow + (supplier != null ? SupplyTripEvery : SupplySearchEvery);
+            if (supplier != null)
+            {
+                CircuitTrace.HitNote(anchorGuid, "group: supply stop opens", supplier.NpcName);
+                var spos = new Vec4(supplier.X, supplier.Y, supplier.Z, supplier.MapId);
+                plan.SetVendorTarget(supplier.NpcEntry, spos);
+                plan.SupplyTrip = true;
+                plan.SetPhase(GroupPhase.GroupVendor);
+                Emit(anchorGuid, prevPhase, GroupPhase.GroupVendor,
+                    $"supply stop npc={supplier.NpcEntry} \"{supplier.NpcName}\" short={string.Join(",", members.Where(m => m.Shops).Select(m => $"{m.Guid}:{m.SupplyNeed}{(m.WeaponWish != 0 ? $"+w{m.WeaponWish}" : "")}"))}", members);
+                return GroupOrder.ToNpc(GroupPhase.GroupVendor, anchorGuid, supplier.NpcEntry, spos);
+            }
+        }
+
+        if (gearOrBags && !vendorOnCooldown)
         {
             CircuitTrace.Hit(anchorGuid, "group: vendor needed, shared lookup runs");
-            bool anyNeedsRepair = members.Any(m => m.Durability < GroupRepairRequiredBelowDurability);
+            bool anyNeedsRepair = members.Any(m => m.RepairDueBelow(GroupRepairRequiredBelowDurability));
             var vendor = zoneData.GetNearestVendor(anchor.ZoneId, anchor.MapId, anchor.Pos.X, anchor.Pos.Y,
-                                                   members.Min(m => m.Level), anyNeedsRepair);
+                                                   members.Min(m => m.Level), anyNeedsRepair,
+                                                   members.Aggregate(0, (mask, m) => mask | BotIdentity.PlayerGroupMask(m.Identity?.Race)));
             if (vendor != null)
             {
                 CircuitTrace.HitNote(anchorGuid, "group: shared vendor chosen, window opens", vendor.NpcName);
@@ -649,6 +737,30 @@ public static class GroupCoordinator
         // shelves it — durable, escalating, logged ("shelving [id] (meat_grinder ...)"), expiring —
         // instead of a bespoke side-channel defer. No active quest (deaths during a pure grind
         // window) -> nothing to shelve; the retreat leg alone applies.
+        // One of them found nothing but prey too strong for the party: the party turns to something else.
+        foreach (var m in members)
+            if (m.Failure is { CommandType: "GRIND" or "MOVE_TO", Reason: "too_strong" })
+            {
+                CircuitTrace.Hit(m.Guid, "group: prey too strong, objective dropped");
+                m.Failure = null;
+                m.LastGroupOrder = GroupOrder.None;
+                if (vctx.Quest?.Active == null) continue;   // cb:fold nothing to shelve, the probe above names the member
+                vctx.Pending = null;
+                vctx.Failure = new WaitFailure { CommandType = "GRIND", Reason = "too_strong", Utc = DateTime.UtcNow };
+            }
+
+        // Nobody to use the thing on where one of them looked: the party's planner names the next place.
+        foreach (var m in members)
+            if (m.Failure is { } lost && (QuestPlanner.NobodyHere(lost) || QuestPlanner.NotLearnedYet(lost)))
+            {
+                CircuitTrace.HitNote(m.Guid, "group: nobody there to use it on, or a spell not learned yet", lost.Reason);
+                m.Failure = null;
+                m.LastGroupOrder = GroupOrder.None;
+                if (vctx.Quest?.Active == null || !QuestPlanner.IsErrandStep(vctx.Step)) continue;   // cb:fold the party is elsewhere already
+                vctx.Pending = null;
+                vctx.Failure = new WaitFailure { CommandType = lost.CommandType, Reason = lost.Reason, Utc = DateTime.UtcNow };
+            }
+
         if (plan.PendingGrinderDefer)
         {
             CircuitTrace.Hit(vctx.Guid, "group: meat-grinder shelve consumed");
@@ -693,6 +805,22 @@ public static class GroupCoordinator
             && plan.GrindLockWeakestLevel == 0)
         {
             CircuitTrace.Hit(vctx.Guid, "group: fresh grind-lock, exhaust ladder check");
+            // Dec 28, 2026: party H spent eighty minutes in its starting valley, twenty at a time, because only the fourth lock in
+            // a row made it look farther than 300 yards. Under normal rules it looks once before it settles down.
+            if (!plan.WideReach && members.All(m => m.NormalRules))
+            {
+                CircuitTrace.Hit(vctx.Guid, "group: nothing near, looking as far as the next village");
+                plan.WideReach = true;
+                vctx.Identity.GrindLockUntil = null;
+                vctx.Quest ??= new QuestScratch();
+                RefreshVirtualEligibility(vctx, members, quests, plan);
+                EmitForce(anchorGuid, prevPhase, prevPhase, $"nothing left within {GroupInjectRadiusYards:F0}yd -> looking {GroupInjectRadiusWideYards:F0}yd: [{string.Join(",", vctx.Quest.Batch.Select(b => b.QuestId))}]", members);
+            }
+            else plan.WideReach = false;
+        }
+
+        if (vctx.Identity?.GrindLockUntil is DateTime stillLocked && DateTime.UtcNow < stillLocked && plan.GrindLockWeakestLevel == 0)
+        {
             string fp = string.Join(",", vctx.Identity.DeferredQuestIds.Keys.OrderBy(k => k));
             if (fp.Length > 0 && fp == plan.LastExhaustSet)
             {
@@ -763,7 +891,7 @@ public static class GroupCoordinator
                 // grinds nearby level-appropriate mobs (entry=0, C++ scan), focus-fire on. XP flows,
                 // the weakest actually levels, and both release keys (the ding above, the wall clock)
                 // become reachable.
-                var lockPoint = EnsureGrindPoint(plan, anchor);
+                var lockPoint = HuntingPlace(plan, members, anchor, safety);
                 Emit(anchorGuid, prevPhase, GroupPhase.GroupGrind,
                     $"virtual: grind-lock {(int)Math.Ceiling((vgl - DateTime.UtcNow).TotalMinutes)}m -> grind together @({lockPoint.X:F0},{lockPoint.Y:F0})", members);
                 plan.SetPhase(GroupPhase.GroupGrind);
@@ -791,11 +919,41 @@ public static class GroupCoordinator
         // behind exactly this for 10+ hours on 2026-07-04. Now: resolve wins if it can; an
         // unresolved-but-expired WAIT becomes a deadline Failure the real Recover shelves
         // (DeferAcceptedQuest — durable, carried); only an unresolved, unexpired WAIT re-stamps.
+        if (anchor.NormalRules && plan.ClockStoodStill(vctx.Pending, DateTime.UtcNow) is { Ticks: > 0 } stood)
+        {
+            CircuitTrace.Hit(vctx.Guid, "group: the clock of the leg stood still meanwhile (seconds)", (int)stood.TotalSeconds);
+            if (stood.TotalSeconds > 60) EmitForce(anchorGuid, prevPhase, prevPhase, $"back to the leg, its clock stood still for {stood.TotalSeconds:F0} s", members);
+        }
         if (vctx.Pending != null && !TryResolveVirtualWait(
                 plan, vctx, members, quests, anchorGuid, prevPhase))
         {
             CircuitTrace.Hit(vctx.Guid, "group: virtual WAIT unresolved");
-            if (vctx.Pending is { Expired: true })
+            if (vctx.Pending is { IsObjectiveGrind: true } leg && vctx.Quest?.Active is { } work
+                && plan.GainLetsItGoOn(leg, Haul(members, work.QuestId), DateTime.UtcNow))
+                CircuitTrace.Hit(vctx.Guid, "group: the party gains, its objective goes on", work.QuestId);   // cb:fold clock moved, the probe names the quest
+            // Over the sea or behind the mountains: two of them looked for the whole road and there is none. An hour in the mountains of Dun Morogh on
+            // the way to a priest in Stormwind (Dec 28, 2026, 16:50 to 17:26, FAULTS 146). Recover puts the errand aside like a loner's.
+            if (anchor.NormalRules && vctx.Pending is { CommandType: "MOVE_TO" } && plan.LastVirtualCommand is { } far
+                && TryExtractCoords(far, out float fx, out float fy, out _, out _, out _, out _, out _, out _) && NoWayThere(members, fx, fy, DateTime.UtcNow) is { } why)
+            {
+                CircuitTrace.HitNote(vctx.Guid, "group: no way there on foot, the trip is given up", why);
+                EmitForce(anchorGuid, prevPhase, prevPhase, $"{why} to ({fx:F0},{fy:F0}) on foot, the trip is given up", members);
+                foreach (var m in members) m.NoWayTo = m.DeadlyWayTo = null;
+                vctx.Failure = new WaitFailure { CommandType = "MOVE_TO", Reason = why, Utc = DateTime.UtcNow };
+                vctx.Pending = null;
+            }
+            if (anchor.NormalRules && vctx.Pending is { IsObjectiveGrind: false, CommandType: "MOVE_TO" } trip && plan.LastVirtualCommand is { } where
+                && TryExtractCoords(where, out float gx, out float gy, out _, out _, out _, out _, out _, out _)
+                && plan.NearerLetsItGoOn(trip, members.Max(m => Dist2(m.Pos.X, m.Pos.Y, gx, gy)), DateTime.UtcNow))
+            {
+                CircuitTrace.Hit(vctx.Guid, "group: the party comes nearer, the trip goes on", (int)plan.NearestYards);
+                EmitForce(anchorGuid, prevPhase, prevPhase, $"nearer than ever ({plan.NearestYards:F0} yd), the trip goes on", members);
+            }
+            if (vctx.Pending == null)
+            {
+                CircuitTrace.Hit(vctx.Guid, "group: on to the next errand");   // cb:fold falls through to PlanNext, as below
+            }
+            else if (vctx.Pending is { Expired: true })
             {
                 CircuitTrace.Hit(vctx.Guid, "group: virtual WAIT deadline expired -> shelve");
                 vctx.Failure ??= new WaitFailure { CommandType = vctx.Pending.CommandType, Reason = "deadline", Utc = DateTime.UtcNow };
@@ -809,6 +967,16 @@ public static class GroupCoordinator
                 CircuitTrace.Hit(vctx.Guid, "group: virtual WAIT outstanding, re-stamp order");
                 return BuildGroupOrderFromVirtual(plan, vctx, anchor, anchorGuid, members, safety, prevPhase);
             }
+        }
+
+        // Between two legs: a quest some of us carry and others here lack is taken by those first, or the party does it twice.
+        if (anchor.NormalRules && GiverForTheLate(plan, anchor, members, quests, DateTime.UtcNow) is { } late
+            && PathSafeForWeakest(members, anchor, late, safety))
+        {
+            CircuitTrace.Hit(anchorGuid, "group: back to the giver for those who lack the quest", plan.Late.QuestId);
+            var phase = AllWithinReach(members, late, ArrivalReachYards) ? GroupPhase.Accept : GroupPhase.TravelToGiver;
+            Emit(anchorGuid, prevPhase, phase, $"some of us lack q=[{plan.Late.QuestId}] -> giver={late.NpcEntry}", members);
+            return ToNpc(plan, phase, anchorGuid, late);
         }
 
         var step = questPlanner.PlanNext(vctx, vsnap);
@@ -827,7 +995,7 @@ public static class GroupCoordinator
                 // level-appropriate mobs at the clump point, never a latched single mob and never an
                 // idle clump. When a union quest becomes workable again (a defer expires, the weakest
                 // levels, the Fix-4 ladder force-expires), the next tick re-derives it.
-                var idlePoint = EnsureGrindPoint(plan, anchor);
+                var idlePoint = HuntingPlace(plan, members, anchor, safety);
                 Emit(anchorGuid, prevPhase, GroupPhase.GroupGrind, $"virtual: no shared quest -> grind together @({idlePoint.X:F0},{idlePoint.Y:F0})", members);
                 plan.SetPhase(GroupPhase.GroupGrind);
                 return GroupOrder.GrindAt(anchorGuid, idlePoint);
@@ -840,6 +1008,50 @@ public static class GroupCoordinator
         return BuildGroupOrderFromVirtual(plan, vctx, anchor, anchorGuid, members, safety, prevPhase);
     }
 
+    /// <summary>Two of them say that there is no way, or only a deadly one: the reason, as a loner's planner knows it. A party stood eight minutes before
+    /// a road with a lion of 23 on it and asked again every second (second world, Dec 28, 2026, FAULTS 148).</summary>
+    internal static string? NoWayThere(IReadOnlyList<BotContext> members, float x, float y, DateTime now)
+    {
+        bool Said((float X, float Y, DateTime Utc)? word) => word is { } n && now - n.Utc < TimeSpan.FromMinutes(5) && Dist2(n.X, n.Y, x, y) < 40f;
+        return members.Count(m => Said(m.NoWayTo)) >= 2 ? "no_way" : members.Count(m => Said(m.DeadlyWayTo)) >= 2 ? "too_strong" : null;
+    }
+
+    // The party's dungeon: DungeonDriver decides, here it is counted, said and stamped.
+    private static GroupOrder DriveDungeon(GroupPlan plan, DungeonVisit v, List<BotContext> members, BotContext tank, GroupPhase prevPhase)
+    {
+        foreach (var m in members)
+            if (!m.Dead) v.Down.Remove(m.Guid);   // cb:fold up again
+            else if (v.Down.Add(m.Guid))
+            {
+                CircuitTrace.Hit(m.Guid, "group: death in a dungeon", ++v.Deaths);
+                if (v.Down.Count == members.Count) v.Wipes++;
+                EmitForce(tank.Guid, prevPhase, GroupPhase.Dungeon, $"{v.Entry.Name}: {m.Name} died, {v.Deaths} deaths, {v.Wipes} wipes", members);
+            }
+        if (tank.DungeonReport is { } report)
+        {
+            tank.DungeonReport = null;
+            DungeonDriver.Report(v, report, tank.MapId, DateTime.UtcNow);
+            if (!report.StartsWith("phase=moved")) EmitForce(tank.Guid, prevPhase, GroupPhase.Dungeon, $"{v.Entry.Name}: {report}", members);
+        }
+        if (v.Over != null && !v.Told)
+        {
+            v.Told = true;
+            CircuitTrace.HitNote(tank.Guid, "group: the dungeon visit is over", v.Over);
+            EmitForce(tank.Guid, prevPhase, GroupPhase.Dungeon, $"{v.Entry.Name} {v.Over}: {(DateTime.UtcNow - v.StartedUtc).TotalMinutes:F0} min, {v.Pulls} pulls, {v.Deaths} deaths, {v.Wipes} wipes{(v.Unknown ? ", its beginning is not known" : "")}", members);
+        }
+        if (DungeonDriver.Finished(v, members))
+        {
+            CircuitTrace.Hit(tank.Guid, "group: out of the dungeon", v.Entry.Map);
+            EmitForce(tank.Guid, prevPhase, GroupPhase.Dungeon, $"{v.Entry.Name}: everybody is out", members);
+            plan.Dungeon = null;
+        }
+        var (stage, at, why) = DungeonDriver.Decide(v, members);
+        CircuitTrace.HitNote(tank.Guid, "group: dungeon stage", stage.ToString());
+        Emit(tank.Guid, prevPhase, GroupPhase.Dungeon, $"{v.Entry.Name} {stage}: {why}", members);
+        plan.SetPhase(GroupPhase.Dungeon);
+        return GroupOrder.Dungeon(tank.Guid, stage, at, stage == DungeonStage.Out ? v.Door.Map : v.Entry.Map);
+    }
+
     // Lazily create the persistent virtual member. Deliberately NOT reset by anything in this file --
     // its accrued state (deferrals, overflow-grind attempts, the in-flight leg) is exactly as durable
     // as a real bot's own BotIdentity/QuestScratch.
@@ -849,7 +1061,7 @@ public static class GroupCoordinator
         {
             CircuitTrace.Hit(-1, "group: virtual member created");   // -1 IS the virtual bot's guid
             var vctx = new BotContext { Guid = -1, Name = "<virtual>" };
-            vctx.Identity = new BotIdentity { Guid = -1, Name = "<virtual>" };
+            vctx.Identity = new BotIdentity { Guid = -1, Name = "<virtual>", GroupId = 0 };   // a party is not alone: elites (133), things in chests (154)
             plan.Virtual = vctx;
             // GroupOrder is left at its default None forever -- that is what routes
             // QuestPlanner.PlanNext through the solo path instead of back into DriveGroup.
@@ -935,8 +1147,19 @@ public static class GroupCoordinator
             FreeSlots = (uint)Math.Max(0, members.Min(m => QuestLogCap - m.QuestLog.Count)),
             TotalSlots = (uint)QuestLogCap,
             QuestLog = merged,
+            NormalRules = members.All(m => m.NormalRules),   // the party's planner knows places to reach and things to use
             StateUtc = DateTime.UtcNow
         };
+    }
+
+    // Dec 28, 2026: a quest that one member has handed in while others still carry it is not done for the party.
+    // It counted as done for everybody, and three of five kept their first quest unfinished for two hours.
+    internal static void KeepWhatOthersStillCarry(HashSet<int> done, IEnumerable<BotContext> members)
+    {
+        foreach (var m in members)
+            foreach (var qid in m.QuestLog.Keys)
+                if (m.Identity is { } id && !id.CompletedQuestIds.Contains(qid) && done.Remove(qid))
+                    CircuitTrace.Hit(m.Guid, "group: still owed here, not done for the party", qid);
     }
 
     // Union the durable exclusion state ("defer for all") and inject newly-eligible-for-someone
@@ -945,6 +1168,11 @@ public static class GroupCoordinator
     {
         var vid = vctx.Identity!;
         vid.Level = vctx.Level;
+        if (vctx.NormalRules)
+        {   // cb:fold where members fell, for FellHere
+            vid.Fallen.Clear();
+            foreach (var (utc, at) in plan.Fell) vid.Fallen.Add((at.X, at.Y, at.Map, utc));
+        }
 
         foreach (var m in members)
         {
@@ -965,6 +1193,7 @@ public static class GroupCoordinator
                     vid.PathBlacklist[kv.Key] = kv.Value;
                 }
         }
+        KeepWhatOthersStillCarry(vid.CompletedQuestIds, members);
         vid.PruneExpiredDeferrals();
         vid.PrunePathBlacklist();
 
@@ -1010,15 +1239,19 @@ public static class GroupCoordinator
 
         foreach (var m in members)
         {
-            if (q.Batch.Count >= GroupInjectCap || injected >= GroupInjectCap) { CircuitTrace.Hit(vctx.Guid, "group: inject cap reached", injected); break; }
+            if (!m.NormalRules && (q.Batch.Count >= GroupInjectCap || injected >= GroupInjectCap)) { CircuitTrace.Hit(vctx.Guid, "group: inject cap reached", injected); break; }
             var id = m.Identity;
             if (id == null) { CircuitTrace.Hit(m.Guid, "group: member identity missing, skip inject"); continue; }
             int raceBit = QuestGraphLoader.RaceToBitmask(id.Race);
             int classBit = QuestGraphLoader.ClassToBitmask(id.ClassId);
             var active = new HashSet<int>(m.QuestLog.Keys);
-            foreach (var node in quests.GetAvailableQuests(raceBit, classBit, id.Level, id.CompletedQuestIds, active))
+            foreach (var node in quests.GetAvailableQuests(raceBit, classBit, id.Level, id.CompletedQuestIds, active, at: id.At))
             {
-                if (q.Batch.Count >= GroupInjectCap || injected >= GroupInjectCap) { CircuitTrace.Hit(vctx.Guid, "group: inject cap reached mid-scan", injected); break; }
+                if (q.Batch.Count >= GroupInjectCap || injected >= GroupInjectCap)
+                {
+                    if (!m.NormalRules) { CircuitTrace.Hit(vctx.Guid, "group: inject cap reached mid-scan", injected); break; }
+                    if (!QuestPlanner.RoomForOurClass(node, true, m.QuestLog.Count)) continue;   // cb:fold only what our own class is asked still goes in
+                }
                 if (have.Contains(node.QuestId)) { CircuitTrace.Hit(m.Guid, "group: quest already in batch"); continue; }
                 if (!QuestPlanner.IsPickable(node, id)) { CircuitTrace.Hit(m.Guid, "group: not pickable for this member"); continue; }               // THIS member's own eligibility (grey/red/blacklist/etc for them)
                 if (vid.DeferredQuestIds.ContainsKey(node.QuestId)) { CircuitTrace.Hit(m.Guid, "group: group-deferred, skip inject"); continue; }    // group-level defer (any member) still applies
@@ -1027,7 +1260,8 @@ public static class GroupCoordinator
                 // Fix 4 rung 4: a group stuck in identical exhaust cycles widens its reach so
                 // acquisition can seed the NEXT hub (Goldshire -> Westbrook / the Westfall border
                 // givers) instead of re-locking on a drained one forever.
-                float injectRadius = plan.ExhaustCycles >= 4 ? GroupInjectRadiusWideYards : GroupInjectRadiusYards;
+                float injectRadius = plan.WideReach || plan.ExhaustCycles >= 4 ? GroupInjectRadiusWideYards : GroupInjectRadiusYards;
+                if (m.NormalRules) injectRadius = Math.Max(injectRadius, QuestPlanner.LocalYards(node, true));   // cb:fold a radius, the outcome is probed below
                 if (Dist2(vctx.Pos.X, vctx.Pos.Y, node.Giver.X, node.Giver.Y) > injectRadius) { CircuitTrace.Hit(m.Guid, "group: giver beyond inject radius"); continue; }
 
                 q.Batch.Add(new BatchQuest { QuestId = node.QuestId, Node = node, Accepted = false });
@@ -1041,13 +1275,40 @@ public static class GroupCoordinator
     // has produced a terminal outcome. True = resolved progress OR an explicit Failure (Pending
     // cleared, safe to ask PlanNext to advance/recover this tick). False = still outstanding (caller
     // re-stamps the same order).
-    private static bool TryResolveVirtualWait(
+    internal static bool TryResolveVirtualWait(
         GroupPlan plan, BotContext vctx, List<BotContext> members, QuestGraphLoader quests,
         int anchorGuid, GroupPhase prevPhase)
     {
         var p = vctx.Pending;
         if (p == null) { CircuitTrace.Hit(vctx.Guid, "group: no pending WAIT, trivially resolved"); return true; }
         var active = vctx.Quest?.Active;
+
+        // Dec 27, 2026: a party stood for ten minutes with two orders a second. The planner worked on a quest that nobody held
+        // (offered to the union of all, open to none of them), so nobody owed anything and the leg was done as soon as it began.
+        if (active != null && vctx.Quest is { } plans && members.All(m => !m.QuestLog.ContainsKey(active.QuestId)
+                && (p.IsObjectiveGrind || p.ExpectedEvent == "QUEST_ACCEPT_ACK" && !CanStillAccept(m, active.QuestId, quests))))
+        {
+            CircuitTrace.Hit(vctx.Guid, "group: nobody holds this quest, dropped from the plan", active.QuestId);
+            vctx.Identity?.DeferQuest(active.QuestId, TimeSpan.FromMinutes(10));
+            plans.Batch.RemoveAll(b => b.QuestId == active.QuestId);
+            plans.Active = null;
+            plan.LatchedObjective = ExecDirective.None;
+            vctx.Pending = null;
+            return true;
+        }
+
+        // An errand is over when nobody who holds the quest still owes it, however it was done.
+        if (QuestPlanner.IsErrandStep(vctx.Step) && active != null)
+        {
+            CircuitTrace.Hit(vctx.Guid, "group: resolving errand WAIT", active.QuestId);
+            if (members.Any(m => m.QuestLog.TryGetValue(active.QuestId, out var e) && e.Status != QuestStatusComplete))
+                return false;   // cb:fold still owed, the probe above names the quest
+            vctx.Pending = null;
+            vctx.SetStep("plan");
+            vctx.MarkProgress();
+            plan.ExhaustCycles = 0; plan.LastExhaustSet = "";
+            return true;
+        }
 
         if (p.CommandType == "MOVE_TO" && p.IsObjectiveGrind)
         {
@@ -1079,7 +1340,8 @@ public static class GroupCoordinator
                 // member still owes the work; it is a proven route FAILURE, not successful completion. Let
                 // reachable holders finish, then surface no_path into the virtual planner so Recover shelves
                 // this objective for the whole group instead of false-advancing to obj_sync.
-                if (m.Dead) { CircuitTrace.Hit(m.Guid, "group: dead member skipped in owes check"); continue; }
+                // Under normal rules the dead come back on foot and still owe: skipping them ended the leg and began it anew.
+                if (m.Dead && !m.NormalRules) { CircuitTrace.Hit(m.Guid, "group: dead member skipped in owes check"); continue; }
                 if (!m.QuestLog.TryGetValue(active.QuestId, out var e)) { CircuitTrace.Hit(m.Guid, "group: not a holder of this quest"); continue; }   // not a holder
                 if (e.Status == QuestStatusComplete) { CircuitTrace.Hit(m.Guid, "group: holder already complete"); continue; }
                 bool owes = false;
@@ -1169,7 +1431,7 @@ public static class GroupCoordinator
                     // bot has committed to accepting this quest, a member who's simply eligible per the
                     // graph (race/class/level/prereqs) should accept it too, even if some OTHER solo-only
                     // pick filter would have deprioritized it for them individually.
-                    return quests.GetAvailableQuests(raceBit, classBit, id.Level, id.CompletedQuestIds, activeIds)
+                    return quests.GetAvailableQuests(raceBit, classBit, id.Level, id.CompletedQuestIds, activeIds, at: id.At)
                                  .Any(n => n.QuestId == qid.Value);
                 }
                 return m.QuestLog.TryGetValue(qid.Value, out var e) && e.Status == QuestStatusComplete;
@@ -1199,9 +1461,72 @@ public static class GroupCoordinator
         return true;
     }
 
+    private static bool CanStillAccept(BotContext m, int questId, QuestGraphLoader quests) =>
+        m.Identity is { } id && quests.GetAvailableQuests(QuestGraphLoader.RaceToBitmask(id.Race), QuestGraphLoader.ClassToBitmask(id.ClassId),
+            id.Level, id.CompletedQuestIds, new HashSet<int>(m.QuestLog.Keys), at: id.At).Any(n => n.QuestId == questId);
+
+    internal const float LateGiverYards = 300f;
+    internal const float HereYards = 40f;
+
+    // Dec 28, 2026: whoever was with a trainer or a smith while the party accepted a quest never got it: one holder is enough for the
+    // party to count it as taken. "Lazy Peons" was done twice, first by three and then by the other two, and it was not the only one.
+    // Only for a giver nearby, only while somebody still has work on the quest, and once an hour for each quest.
+    internal static QuestNpcLocation? GiverForTheLate(GroupPlan plan, BotContext anchor, List<BotContext> members, QuestGraphLoader quests, DateTime now)
+    {
+        if (!quests.IsLoaded) return null;
+        QuestNpcLocation? Lacking(int questId) => members
+            .Select(m => m.QuestLog.Count < QuestLogCap && !m.QuestLog.ContainsKey(questId) && m.Identity is { } id
+                ? quests.GetAvailableQuests(QuestGraphLoader.RaceToBitmask(id.Race), QuestGraphLoader.ClassToBitmask(id.ClassId), id.Level,
+                    id.CompletedQuestIds, new HashSet<int>(m.QuestLog.Keys), at: id.At).FirstOrDefault(n => n.QuestId == questId && QuestPlanner.IsPickable(n, id))?.Giver
+                : null)
+            .FirstOrDefault(g => g != null && g.Map == anchor.MapId);
+
+        if (plan.Late.QuestId != 0)
+        {
+            if (now < plan.Late.Until && Lacking(plan.Late.QuestId) is { } still) return still;
+            CircuitTrace.Hit(anchor.Guid, "group: those who lacked the quest have it, or time is up", plan.Late.QuestId);
+            plan.Late = default;
+        }
+        (QuestNpcLocation Giver, int QuestId, float Yards)? best = null;
+        // Whoever stands right here may have more for us, above all the next one after the quest just handed in: "Evershine" was
+        // offered by the very one the party walked away from, and it came back four minutes later (Dec 28, 2026, twice in ten minutes).
+        foreach (var m in members)
+        {
+            if (m.QuestLog.Count > QuestLogCap - 4 || m.Identity is not { } id) continue;
+            foreach (var n in quests.GetAvailableQuests(QuestGraphLoader.RaceToBitmask(id.Race), QuestGraphLoader.ClassToBitmask(id.ClassId), id.Level,
+                         id.CompletedQuestIds, new HashSet<int>(m.QuestLog.Keys), at: id.At))
+            {
+                if (n.Giver is not { } here || here.Map != anchor.MapId || plan.LateAsked.TryGetValue(n.QuestId, out var asked) && now - asked < TimeSpan.FromHours(1)) continue;
+                float yards = Dist2(anchor.Pos.X, anchor.Pos.Y, here.X, here.Y);
+                if (yards <= HereYards && (best == null || yards < best.Value.Yards) && QuestPlanner.IsPickable(n, id)) best = (here, n.QuestId, yards);
+            }
+        }
+        if (best is { } next)
+        {
+            CircuitTrace.Hit(anchor.Guid, "group: there is more to take right here", next.QuestId);
+            plan.LateAsked[next.QuestId] = now;
+            plan.Late = (next.QuestId, now.AddSeconds(90));
+            return next.Giver;
+        }
+        foreach (int questId in members.SelectMany(m => m.QuestLog).Where(q => q.Value.Status != QuestStatusComplete).Select(q => q.Key).Distinct())
+        {
+            if (plan.LateAsked.TryGetValue(questId, out var asked) && now - asked < TimeSpan.FromHours(1)) continue;
+            if (Lacking(questId) is not { } giver) continue;
+            float yards = Dist2(anchor.Pos.X, anchor.Pos.Y, giver.X, giver.Y);
+            if (yards <= LateGiverYards && (best == null || yards < best.Value.Yards)) best = (giver, questId, yards);
+        }
+        if (best is not { } go) return null;
+        CircuitTrace.Hit(anchor.Guid, "group: some of us lack a quest the others carry", go.QuestId);
+        plan.LateAsked[go.QuestId] = now;
+        plan.Late = (go.QuestId, now.AddMinutes(3));
+        return go.Giver;
+    }
+
     // Mirrors BotExecutor.IssueAsync's Outstanding construction, minus the actual bridge send (the
     // virtual bot has no real connection). LastVirtualCommand carries the payload BuildGroupOrderFromVirtual
     // needs for the enriched-objective case (x/y/z/creature_entry aren't retained on Outstanding itself).
+    private static readonly TimeSpan ErrandDeadline = TimeSpan.FromMinutes(6);
+
     private static void ArmVirtualPending(GroupPlan plan, BotContext vctx, BridgeCommand cmd, string expectedEvent, TimeSpan deadline)
     {
         var now = DateTime.UtcNow;
@@ -1213,6 +1538,8 @@ public static class GroupCoordinator
             questId = Convert.ToInt32(qo);
         }
 
+        if (QuestPlanner.IsErrandStep(vctx.Step)) deadline = ErrandDeadline;   // the walk there and the work of everybody who holds it
+
         vctx.Pending = new Outstanding
         {
             CommandType = cmd.Type,
@@ -1223,7 +1550,13 @@ public static class GroupCoordinator
             QuestId = questId
         };
         plan.LastVirtualCommand = cmd;
+        plan.Haul = -1;
+        plan.NearestYards = -1;
     }
+
+    // Everything the party's logs show for one quest: kills and things, all members together.
+    internal static int Haul(IEnumerable<BotContext> members, int questId)
+        => members.Sum(m => m.QuestLog.TryGetValue(questId, out var e) ? e.MobCounts.Sum() + e.ItemCounts.Sum() : 0);
 
     // Translate the virtual bot's CURRENT state (Step / Pending / Quest.Active) into the GroupOrder to
     // stamp on real members this tick. Called both right after a fresh Issue (arms + translates the
@@ -1303,6 +1636,22 @@ public static class GroupCoordinator
                     plan.SetPhase(GroupPhase.Objective);
                     Emit(anchorGuid, prevPhase, GroupPhase.Objective, $"virtual: quest={active.QuestId} cre={creatureEntry}", members);
                     return GroupOrder.Engage(anchorGuid, directive);
+                }
+
+            case var errand when QuestPlanner.IsErrandStep(errand) && active != null && vctx.Quest!.DeedPlace is { Map: >= 0 } at:
+                {
+                    CircuitTrace.Hit(vctx.Guid, "group: virtual step errand", active.QuestId);
+                    var place = new QuestNpcLocation { NpcEntry = at.Entry, X = at.X, Y = at.Y, Z = at.Z, Map = at.Map };
+                    if (!PathSafeForWeakest(members, anchor, place, safety))
+                    {
+                        CircuitTrace.Hit(anchorGuid, "group: errand path unsafe for weakest -> defer + grind");
+                        RouteVirtualUnsafe(vctx, place, anchor, safety);
+                        Emit(anchorGuid, prevPhase, GroupPhase.GroupGrind, $"virtual: errand q=[{active.QuestId}] unsafe -> path_unsafe defer; grind together", members);
+                        return GroupGrindAt(plan, anchor, anchorGuid);
+                    }
+                    plan.SetPhase(GroupPhase.Errand);
+                    Emit(anchorGuid, prevPhase, GroupPhase.Errand, $"virtual: errand q=[{active.QuestId}] cre={at.Entry} @({at.X:F0},{at.Y:F0})", members);
+                    return GroupOrder.Errand(anchorGuid, active.QuestId, at.Entry, new Vec4(at.X, at.Y, at.Z, at.Map));
                 }
 
             // 2026-07-01 BUG FIX: "accept" and "turnin" are the step names PlanNext's OWN switch sets
@@ -1420,6 +1769,38 @@ public static class GroupCoordinator
     // Memoize the clump point for the CURRENT GroupGrind window (a live anchor position would change
     // the stamped order — structural equality — every tick and re-path the team at tick speed, the
     // vendor-memo lesson). Rounded to 5yd; SetPhase clears it when the window closes.
+    // A party without a quest hunted where it stood: among raptors of 16 to 18 with members of 11 (Horde party, Dec 28, 2026, 20:35, three dead a minute
+    // later, FAULTS 163). It stays if there is something for the weakest and nothing far above, else it goes where that is so.
+    internal static Vec4 HuntingPlace(GroupPlan plan, List<BotContext> members, BotContext anchor, ZoneSafetyMap safety)
+    {
+        if (!anchor.NormalRules || !safety.IsLoaded) return EnsureGrindPoint(plan, anchor);   // cb:fold everybody else as before
+        var now = DateTime.UtcNow;
+        if (plan.HuntAt is { } kept && now < kept.Until && kept.At.Map == anchor.MapId && !plan.FellNear(kept.At.Map, kept.At.X, kept.At.Y, 150f)) return kept.At;   // cb:fold every tick of the hunt
+        int weakest = members.Min(m => m.Level);
+        var team = ZoneSafetyMap.TeamFromFaction(anchor.Identity?.Faction);
+        int map = anchor.MapId;
+        bool TooHot(float x, float y) => plan.FellNear(map, x, y, 200f)
+            || Math.Max(safety.GetMaxCreatureLevelOnPath(map, x - 120, y, x + 120, y, team), safety.GetMaxCreatureLevelOnPath(map, x, y - 120, x, y + 120, team)) > weakest + 4;
+        GrindCell? Ground(float yards, int crowd) => safety.FindGrindCell(map, anchor.Pos.X, anchor.Pos.Y, weakest, yards, team, highOffset: 2, dangerCeil: 3, minSpawn: crowd,
+            onLand: true, reject: (x, y) => TooHot(x, y) || safety.IsNoPathDest(map, x, y) || safety.IsEnemyGuardCell(map, x, y, team));
+        Vec4 at;
+        if (Ground(150f, 2) != null)
+        {
+            CircuitTrace.Hit(anchor.Guid, "group: enough to hunt right here", weakest);
+            at = new Vec4(MathF.Round(anchor.Pos.X / 5f) * 5f, MathF.Round(anchor.Pos.Y / 5f) * 5f, anchor.Pos.Z, map);
+        }
+        else if ((Ground(1000f, 4) ?? Ground(2500f, 4)) is { } ground)
+        {
+            CircuitTrace.Hit(anchor.Guid, "group: nothing fitting here, to better hunting ground", ground.DistYards);
+            at = new Vec4(ground.X, ground.Y, ground.Z, map);
+        }
+        else return EnsureGrindPoint(plan, anchor);   // cb:fold nothing better known: as before
+        plan.HuntAt = (at, now.AddMinutes(10));
+        plan.GrindPoint = at;
+        plan.HasGrindPoint = true;
+        return at;
+    }
+
     private static Vec4 EnsureGrindPoint(GroupPlan plan, BotContext anchor)
     {
         if (plan.Phase == GroupPhase.GroupGrind && plan.HasGrindPoint)
@@ -1435,6 +1816,14 @@ public static class GroupCoordinator
         plan.HasGrindPoint = true;
         return p;
     }
+
+    private static Vec4? RefugeOf(GroupPlan plan, List<BotContext> members, BotContext anchor, ZoneDataLoader zoneData)
+        => plan.Refuge(DateTime.UtcNow, members.Where(m => !m.Dead).Select(m => new Vec4(m.Pos.X, m.Pos.Y, m.Pos.Z, m.MapId)),
+            zoneData.NearestTown(anchor.MapId, anchor.Pos.X, anchor.Pos.Y, members.Aggregate(0, (mask, m) => mask | BotIdentity.PlayerGroupMask(m.Identity?.Race))));
+
+    // Risen at the graveyard and weak for ten minutes: we go there. Three of the Horde party stood guard over two empty bodies among raptors of 18, the two
+    // were alive 570 yards away (Dec 28, 2026, 19:55, FAULTS 158).
+    internal static bool RoseElsewhere(Vec3 at, int map, Vec4 guarded) => map != guarded.Map || Dist2(at.X, at.Y, guarded.X, guarded.Y) > 80f;
 
     // Round 5 (2026-07-04): death-episode bookkeeping. Counts alive->dead TRANSITIONS (not
     // dead-ticks) into a rolling window; captures proven-safe ground whenever the party has been
@@ -1453,6 +1842,7 @@ public static class GroupCoordinator
             {
                 CircuitTrace.Hit(g, "group: new death recorded in window");
                 plan.RecentDeaths.Enqueue(now);
+                if (members.FirstOrDefault(m => m.Guid == g) is { } fallen) plan.Fell.Add((now, fallen.FallenAt));   // cb:fold named by the line above
                 plan.LastDeathUtc = now;
             }
         }
@@ -1467,8 +1857,8 @@ public static class GroupCoordinator
         {
             if (!dm.Dead) { CircuitTrace.Hit(dm.Guid, "group: rez-guard scan skips living member"); continue; }
             bool guarded = members.Any(o => o.Guid != dm.Guid && !o.Dead
-                && o.MapId == dm.MapId
-                && Dist2(o.Pos.X, o.Pos.Y, dm.Pos.X, dm.Pos.Y) <= GroupGuardYards);
+                && o.MapId == dm.FallenAt.Map
+                && Dist2(o.Pos.X, o.Pos.Y, dm.FallenAt.X, dm.FallenAt.Y) <= GroupGuardYards);
             if (guarded) { CircuitTrace.Hit(dm.Guid, "group: corpse guarded by teammate"); dm.GroupGuardNearUtc = now; }
         }
 
@@ -1486,6 +1876,7 @@ public static class GroupCoordinator
                 MathF.Round(anchor.Pos.Y / 5f) * 5f,
                 anchor.Pos.Z, anchor.MapId);
             plan.HasLastSafePoint = true;
+            plan.Calm(plan.LastSafePoint);
         }
 
         bool retreatActive = plan.RetreatUntil is DateTime r && now < r;
@@ -1497,7 +1888,7 @@ public static class GroupCoordinator
             EmitForce(anchorGuid, prevPhase, prevPhase,
                 $"MEAT-GRINDER: {plan.RecentDeaths.Count} deaths/{MeatGrinderWindowSec}s"
                 + (plan.HasLastSafePoint
-                    ? $" -> retreat to ({plan.LastSafePoint.X:F0},{plan.LastSafePoint.Y:F0}) when whole + shelve active quest"
+                    ? $" -> retreat when whole + shelve active quest, last calm at ({plan.LastSafePoint.X:F0},{plan.LastSafePoint.Y:F0})"
                     : " -> no safe point yet; shelve active quest only"), members);
         }
     }
@@ -1554,10 +1945,129 @@ public static class GroupCoordinator
     // TimeSinceProgressSec past 90s without being stuck, and MaxDeadSec (300s) is already death's own
     // backstop -- narrowing the escape to just the two NEW cases avoids regressing a working path to
     // chase a bug that may not even be there.
-    private static bool AnyRecovering(List<BotContext> members)
-        => members.Any(m => m.Dead)
-           || members.Any(m => (m.Goal == Goal.Maintenance || m.Goal == Goal.Training)
-                                && m.TimeSinceProgressSec <= GateLivenessSec);
+    // Under normal rules the server says who could pay for a lesson. The rule of two more levels for everybody counts from a
+    // level kept in memory only: ten characters had learned five lessons between them by level 8 (Dec 28, 2026), and every restart
+    // began the count anew. Half the party is worth the way at once, a single one after a quarter of an hour.
+    internal static readonly TimeSpan LonePupilWaits = TimeSpan.FromMinutes(15);
+    private static readonly TimeSpan TrainLeave = TimeSpan.FromSeconds(15);
+
+    internal static bool CanLearn(BotContext m, DateTime now)
+        => !m.Dead && m.Identity is { HasUnlearnedSpells: true } id && !(id.TrainCooldownUntil is DateTime until && now < until);
+
+    // One lesson is not worth tearing the party apart: Torhoof walked 1,000 yards from the Barrens back to Razor Hill, two of the four left behind
+    // died, and nine minutes were gone (Dec 28, 2026, 11:38). Alone one goes when a trainer is near; an hour without one is long enough.
+    internal const float SchoolIsNear = 400f;
+    internal static readonly TimeSpan LonePupilWaitsAtMost = TimeSpan.FromMinutes(60);
+
+    /// <summary>The trainer nearest to a place who has something for this one, null = none in reach. Set at start.</summary>
+    public static Func<BotContext, Vec4, Vec4?>? School;
+
+    // Each one alone to another town: of eleven times a mage set out, four ended with a lesson; three of party H turned back before enemies the
+    // five of them pass (Dec 28, 2026, 05:00 to 13:23). So the party goes to the town where most of its pupils find a trainer, and only there
+    // everyone looks for their own.
+    internal const float TownYards = 600f;
+    private static readonly TimeSpan SchoolTripFor = TimeSpan.FromMinutes(15), SchoolTripPause = TimeSpan.FromMinutes(30);
+
+    /// <summary>Town: everybody goes there. Open: those with a trainer in this town have leave now.</summary>
+    internal static (Vec4? Town, bool Open) ToSchool(GroupPlan plan, List<BotContext> members, DateTime now, Func<BotContext, Vec4, Vec4?>? school)
+    {
+        static float Far(Vec4 a, Vec4 b) => Dist2(a.X, a.Y, b.X, b.Y);
+        static Vec4 At(BotContext m) => new(m.Pos.X, m.Pos.Y, m.Pos.Z, m.MapId);
+        float? Own(BotContext m) => school!(m, At(m)) is { } t ? Far(At(m), t) : null;
+        if (plan.SchoolTrip is { } trip)
+        {
+            if (now >= trip.Until || members.Any(m => m.MapId != trip.Place.Map))
+            {
+                CircuitTrace.Hit(members[0].Guid, "group: the town of the trainers was not reached in time");
+                plan.SchoolTrip = null;
+                plan.NoSchoolBefore = now + SchoolTripPause;
+                return (null, false);
+            }
+            if (!members.Any(m => CanLearn(m, now)))
+            {
+                CircuitTrace.Hit(members[0].Guid, "group: nobody has a lesson to pay any more, no trip");
+                plan.SchoolTrip = null;
+                return (null, false);
+            }
+            if (members.Any(m => Far(At(m), trip.Place) > TogetherYards)) return (trip.Place, false);   // cb:fold every tick of the way
+            plan.SchoolTrip = null;
+        }
+        else
+        {
+            if (now < plan.NoSchoolBefore || !LessonsAreDue(plan, members, now, school == null ? null : Own)) return (null, false);   // cb:fold nothing due
+            if (school != null && !members.Any(m => CanLearn(m, now) && Own(m) <= SchoolIsNear))
+            {
+                var pupils = members.Where(m => CanLearn(m, now)).ToList();
+                var town = pupils.Select(m => school(m, At(m))).OfType<Vec4>()
+                    .OrderByDescending(p => pupils.Count(m => school(m, p) is { } t && Far(t, p) <= TownYards)).ThenBy(p => Far(At(members[0]), p)).First();
+                plan.SchoolTrip = (town, now + SchoolTripFor);
+                return (town, false);
+            }
+        }
+        plan.PupilsSince = null;
+        foreach (var m in members.Where(m => school == null || Own(m) <= TownYards)) m.TrainLeaveUntil = now + TrainLeave;
+        return (null, true);
+    }
+
+    internal static bool LessonsAreDue(GroupPlan plan, List<BotContext> members, DateTime now, Func<BotContext, float?>? school = null)
+    {
+        // Whoever finds no trainer in reach is no pupil today: the window opened for three, two had nobody to go to, and the third walked
+        // 1,200 yards alone (party A, Dec 28, 2026, 12:44).
+        int pupils = members.Count(m => CanLearn(m, now) && (school == null || school(m) != null));
+        if (pupils == 0)
+        {
+            plan.PupilsSince = null;   // cb:fold nobody owes a visit
+            return false;
+        }
+        plan.PupilsSince ??= now;
+        // Not out of a fight, and not out of a dungeon: only the two continents have trainers.
+        if (members.Any(m => m.InCombat || m.MapId > 1)) return false;   // cb:fold asked again next tick
+        if (pupils * 2 >= members.Count) return true;   // cb:fold half of us: at once
+        var waited = now - plan.PupilsSince;
+        return waited >= LonePupilWaits
+            && (school == null || waited >= LonePupilWaitsAtMost || members.Any(m => CanLearn(m, now) && school(m) <= SchoolIsNear));
+    }
+
+    internal static bool AnyRecovering(List<BotContext> members, DateTime now)
+    {
+        bool any = false;
+        foreach (var m in members)
+        {
+            bool errand = m.Goal == Goal.Maintenance || m.Goal == Goal.Training;
+            bool nearer = ComesNearer(m, errand, now);   // asked of everybody each time: the next trip to the same place begins anew
+            any |= m.Dead || errand && (m.TimeSinceProgressSec <= GateLivenessSec || nearer);
+        }
+        return any;
+    }
+
+    // A walk of more than 90 seconds is no standstill. Without this the party went on while one of them was still on the way to the trainer,
+    // found itself torn apart, and met at a place that one had long left: eight minutes, twice (party A, Dec 28, 2026, 12:44 to 12:52).
+    private static bool ComesNearer(BotContext m, bool errand, DateTime now)
+    {
+        Vec4? goal = !errand || !m.NormalRules || m.Dead ? null : m.Goal == Goal.Training ? m.Train?.TrainerPos : m.Service?.TargetPos;
+        if (goal is not { } to || to.Map != m.MapId)
+        {
+            m.Errand = null;   // cb:fold no errand on this map
+            return false;
+        }
+        float left = Dist2(m.Pos.X, m.Pos.Y, to.X, to.Y);
+        if (m.Errand is not { } way || way.To.X != to.X || way.To.Y != to.Y || left < way.Left - 10f)
+        {
+            m.Errand = (to, left, now);   // cb:fold every few steps of the way
+            return true;
+        }
+        return (now - way.Utc).TotalSeconds <= GateLivenessSec;
+    }
+
+    // Isolation is proven: enough consecutive isolated failures from the same spot, and the latest one is fresh.
+    // An idle sealed member retries only about once a minute, hence the wide bound; it still requires the same
+    // session, map and spot.
+    internal const int StrandedIslandStreak = 3;
+    internal static readonly TimeSpan StrandedEvidenceAge = TimeSpan.FromMinutes(3);
+    internal static bool Stranded(BotContext m, DateTime now)
+        => m.IsolatedStart is { } mark && m.BridgeSessionId != 0 && mark.Session == m.BridgeSessionId &&
+           mark.Map == m.MapId && now >= mark.Utc && now - mark.Utc <= StrandedEvidenceAge &&
+           m.Pos.Dist3D(mark.Origin) <= 4 && (m.Identity?.IslandStreak ?? 0) >= StrandedIslandStreak;
 
     // A member that is dead or hasn't made progress within the liveness window stops gating the
     // group's phases (§6): one frozen member must never freeze the team. Its own progress clock
@@ -1567,10 +2077,61 @@ public static class GroupCoordinator
            || (m.NoPathQuarantinedOrder is { } order && order == m.GroupOrder)
            || m.TimeSinceProgressSec > GateLivenessSec;
 
+    // Hunting we spread out: two at 105 yards were called back in the middle of a fight, 73 seconds for nothing (Dec 28, 2026, 09:57).
+    internal const float TornApartYards = 100f, TornApartHuntingYards = 160f, TogetherYards = 40f;
+    private static readonly TimeSpan RejoinFor = TimeSpan.FromMinutes(3), RejoinPause = TimeSpan.FromMinutes(5);
+
+    // Everybody got the same goal and walked there alone. Whoever had to fight on the way fell behind, and then the Core would not let him
+    // follow: what five of us carry is too much for one. Three of a party stood in Orgrimmar and two before its gate, 650 yards apart, for
+    // ten minutes (Dec 28, 2026, FAULTS 107). The many go back to the few, they are the ones who can.
+    // A place where somebody stands is taken as it is: two yards beside it, at the same height, can be the air above the street below. Three went
+    // 33 yards under the one they were to meet (Orgrimmar, Dec 28, 2026, 13:49).
+    private static float Even(BotContext m, float at) => m.NormalRules ? at : MathF.Round(at / 5f) * 5f;
+
+    // Three minutes are 1260 yards for somebody nothing stops. Torhoof had gone home by Hearthstone, 1550 yards away: the four gave up on half the
+    // way, and all five went on to the next goal, 1350 yards apart (Dec 28, 2026, 14:54 to 14:59, FAULTS 138).
+    internal static TimeSpan TimeToMeet(float yards) => TimeSpan.FromSeconds(Math.Clamp(yards / 4f, RejoinFor.TotalSeconds, 900));
+
+    internal static Vec4? RejoinAt(GroupPlan plan, List<BotContext> members, DateTime now)
+    {
+        static float Apart(BotContext a, BotContext b) => Dist2(a.Pos.X, a.Pos.Y, b.Pos.X, b.Pos.Y);
+        bool oneMap = members.Count > 1 && members.All(m => m.MapId == members[0].MapId);
+        if (plan.Rejoin is { } going)
+        {
+            if (now < going.Until && oneMap && members[0].MapId == going.Place.Map
+                && members.Any(a => members.Any(b => Apart(a, b) > TogetherYards))) return going.Place;   // cb:fold every tick of the way; together anywhere is together
+            // The many could not get to the one: then the one comes to the many. The Alliance party gave up after three minutes, hunted on, and five minutes
+            // later Yorrider was 450 yards away (Dec 28, 2026, 20:18 to 20:23, FAULTS 162).
+            if (now >= going.Until && oneMap && !plan.RejoinTurned)
+            {
+                var amid = members.OrderByDescending(m => members.Count(o => Apart(m, o) <= TogetherYards)).ThenBy(m => m.Guid).First();
+                CircuitTrace.Hit(amid.Guid, "group: not together in time, now the other way round");
+                plan.RejoinTurned = true;
+                var there = new Vec4(Even(amid, amid.Pos.X), Even(amid, amid.Pos.Y), amid.Pos.Z, amid.MapId);
+                plan.Rejoin = (there, now + TimeToMeet(members.Max(m => Apart(m, amid))));
+                return there;
+            }
+            CircuitTrace.Hit(members[0].Guid, now < going.Until ? "group: together again" : "group: not together in time, on with those who are here");
+            plan.RejoinTurned = false;
+            plan.Rejoin = null;
+            plan.NoRejoinBefore = now < going.Until ? now : now + RejoinPause;
+            return null;
+        }
+        float torn = plan.Phase is GroupPhase.Objective or GroupPhase.GroupGrind ? TornApartHuntingYards : TornApartYards;
+        if (!oneMap || now < plan.NoRejoinBefore || !members.Any(a => members.Any(b => Apart(a, b) > torn))) return null;   // cb:fold every tick of a party that is together
+        var lone = members.OrderBy(m => members.Count(o => Apart(m, o) <= TogetherYards)).ThenBy(m => m.Guid).First();
+        var place = new Vec4(Even(lone, lone.Pos.X), Even(lone, lone.Pos.Y), lone.Pos.Z, lone.MapId);
+        plan.Rejoin = (place, now + TimeToMeet(members.Max(m => Apart(m, lone))));
+        return place;
+    }
+
     // Every present, LIVE member is within reach of the NPC on the same map (a stuck/away member is
     // waited-for only up to the liveness escape, then ignored so the group can advance).
-    private static bool AllWithinReach(List<BotContext> members, QuestNpcLocation npc, float reach)
+    // Under normal rules one of us at least stands there: on a walk of more than 90 seconds nobody "makes progress", all five were passed
+    // over, and the party had arrived 1500 yards before its goal (Dec 28, 2026, 09:11).
+    internal static bool AllWithinReach(List<BotContext> members, QuestNpcLocation npc, float reach)
     {
+        if (members.Count > 0 && members[0].NormalRules && !members.Any(m => m.MapId == npc.Map && Dist2(m.Pos.X, m.Pos.Y, npc.X, npc.Y) <= reach)) return false;   // cb:fold every tick of the way
         foreach (var m in members)
         {
             if (IsStuck(m)) { CircuitTrace.Hit(m.Guid, "group: stuck member ignored by arrival gate"); continue; }
@@ -1590,12 +2151,17 @@ public static class GroupCoordinator
     // pathable-around and PASSES: the area rule ("avoid what is simply beyond our level") stays,
     // the lone-mob veto goes. The defer-level math downstream still keys the corridor MAX
     // (RouteVirtualUnsafe reads GetMaxCreatureLevelOnPath), unchanged.
+    // Under normal rules the Core walks round whom it can and weighs who stands in the way; what is judged here is a straight line over the
+    // map. The same ceiling as there (SuiNormalWatch: five levels for a party, three for one alone): on Dec 28, 2026 a party of level 8 to
+    // 10 had walked to Loch Modan, and from there every way was too dangerous, the way home as well. It hunted for half an hour.
+    internal static int NormalTravelMargin(int members) => members >= 4 ? 5 : TravelSafetyMargin;
+
     private static bool PathSafeForWeakest(List<BotContext> members, BotContext anchor, QuestNpcLocation target, ZoneSafetyMap safety)
     {
         if (target.Map != anchor.MapId) { CircuitTrace.Hit(anchor.Guid, "group: cross-map target, not group-travelable"); return false; }   // cross-map travel is per-bot, later
         if (!safety.IsLoaded) { CircuitTrace.Hit(anchor.Guid, "group: safety grid unloaded, degrade open"); return true; }
         int weakest = members.Min(m => m.Level);
-        int threshold = weakest + TravelSafetyMargin;
+        int threshold = weakest + (anchor.NormalRules ? NormalTravelMargin(members.Count) : TravelSafetyMargin);
         // A group is single-faction — the anchor's team is the group's team (FINDING_002).
         var threat = safety.GetPathThreat(anchor.MapId, anchor.Pos.X, anchor.Pos.Y, target.X, target.Y, threshold,
                                           ZoneSafetyMap.TeamFromFaction(anchor.Identity?.Faction));

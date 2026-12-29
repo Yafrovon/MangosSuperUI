@@ -273,6 +273,10 @@ public class BotBrainService : BackgroundService
             mapId = c.MapId,
             zoneId = c.ZoneId,
             durability = c.Durability,
+            normalRules = c.NormalRules,
+            supplyNeed = c.SupplyNeed,
+            observedBody = c.Dead ? c.ObservedBody : null,
+            runningToCorpse = c.RunningToCorpse,
             freeSlots = c.FreeSlots,
             copper = c.Copper,
             inCombat = c.InCombat,
@@ -611,6 +615,25 @@ public class BotBrainService : BackgroundService
     }
 
     /// <summary>Disband a group only after an exact correlated core acknowledgement.</summary>
+    /// <summary>Sends a leveling party on a visit to a dungeon. Everybody must be there and live by normal rules.</summary>
+    public string StartDungeon(DungeonBook book, int groupId, int map, bool anew = false)
+    {
+        var group = _groupManager.GetAllGroups().FirstOrDefault(g => g.GroupId == groupId);
+        if (group == null) return "group_not_found";
+        var members = group.MemberGuids.Select(g => _contexts.TryGetValue(g, out var m) ? m : null).OfType<BotContext>().ToList();
+        if (members.Count != group.MemberGuids.Count || members.Count != 5) return "not_all_here";
+        if (members.Any(m => !m.NormalRules)) return "not_a_leveling_party";
+        if (group.Plan.Dungeon != null && !anew) return "already_on_a_visit";
+        var tank = DungeonDriver.TankOf(members);
+        var visit = book.Open(map, tank.Guid, new Vec4(tank.Pos.X, tank.Pos.Y, tank.Pos.Z, tank.MapId), out string why);
+        if (visit == null) return why;
+        CircuitTrace.Hit(tank.Guid, "host: dungeon visit begins", map);
+        _visitsToResume.TryRemove(tank.Guid, out _);
+        group.Plan.Dungeon = visit;
+        _logger.LogInformation("BotBrain: group {Group} sets out for {Dungeon}, tank {Tank}", groupId, visit.Entry.Name, tank.Name);
+        return "ok";
+    }
+
     public async Task<GroupMutationResult> DisbandGroupAsync(int groupId)
     {
         await _groupMutationGate.WaitAsync();
@@ -932,6 +955,7 @@ public class BotBrainService : BackgroundService
                 return false;
             }
 
+            ctx.ObserveCorpseRun(evt);
             if (evt.EventType == "LEVEL_UP" && evt.NewLevel > 0 && _bots.TryGetValue(guid, out var bot))
             {
                 CircuitTrace.Hit(guid, "host: level-up reflags training", evt.NewLevel);
@@ -942,6 +966,19 @@ public class BotBrainService : BackgroundService
                 // the flag; what it can't afford waits for the next level-up's gold.
                 bot.HasUnlearnedSpells = true;
                 bot.TrainCooldownUntil = null;
+                bot.TrainersBeyondReach.Clear();
+            }
+            else if (evt.EventType == "TRAIN_ACK" && _bots.TryGetValue(guid, out var pupil) && pupil.LastTrainerEntry != 0)
+            {
+                // The next STATE can still speak of the lesson just learned: a moment's patience instead of a second visit.
+                bool nothing = evt.Data.StartsWith("learned=0|", StringComparison.Ordinal);
+                if (!nothing) pupil.LastLessonUtc = DateTime.UtcNow;
+                if (pupil.NormalRules) pupil.TrainCooldownUntil = DateTime.UtcNow.AddSeconds(30);
+                if (nothing && DateTime.UtcNow - pupil.LastLessonUtc > TimeSpan.FromMinutes(2))
+                {
+                    CircuitTrace.Hit(guid, "host: trainer had nothing to teach, asking another next time", pupil.LastTrainerEntry);
+                    pupil.TrainersBeyondReach.Add(pupil.LastTrainerEntry);
+                }
             }
 
             CircuitTrace.Hit(guid, "host: event handed to spine driver");
@@ -1023,6 +1060,7 @@ public class BotBrainService : BackgroundService
 
         // Groups + grouping mode from DB.
         await _groupManager.LoadGroupsFromDbAsync();
+        await LoadVisitsAsync();
         await LoadGroupingModeAsync();
 
         // Wire event routing from bridge → brain (breaks the circular DI).
@@ -1142,7 +1180,14 @@ public class BotBrainService : BackgroundService
                 (DateTime.UtcNow - dcTime).TotalSeconds >= EVICT_DISCONNECT_SEC)
             {
                 CircuitTrace.Hit(guid, "host: stale bot evicted");
-                _groupManager.RemoveFromGroup(guid);
+                // When the world goes down everybody is gone at once, and the party still stands on the server. Until Dec 28, 2026 the
+                // brain struck both parties off its book a minute after a crash, and ten characters came back each for itself.
+                if (_groupManager.GetGroup(guid) is { } party
+                    && GroupManager.GoesOnWithout(party.MemberGuids, guid, m => bridgeStates.TryGetValue(m, out var there) && there.TaskState != "DISCONNECTED"))
+                {
+                    CircuitTrace.Hit(guid, "host: party goes on without the evicted bot", party.GroupId);
+                    _groupManager.RemoveFromGroup(guid);
+                }
                 _bots.TryRemove(guid, out _);
                 _contexts.TryRemove(guid, out _);
                 lock (_initializedGuidsLock) { _initializedGuids.Remove(guid); }
@@ -1169,9 +1214,130 @@ public class BotBrainService : BackgroundService
     /// stays live even when driving is off); when driving is enabled, BotBrain runs the
     /// full tick — Sense → hold Idle (Phase 1) → Supervisor deadline check.
     /// </summary>
+    // What was written last, per guid. A restart of either side must not make anybody forget what beat them (BotMemory).
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, string> _memories = new();
+    private DateTime _memoriesSavedUtc;
+
+    private async Task SaveMemoriesAsync(DateTime now)
+    {
+        if (now - _memoriesSavedUtc < TimeSpan.FromSeconds(10)) return;   // cb:fold pacing
+        _memoriesSavedUtc = now;
+        var changed = new List<(int Guid, string Memory)>();
+        foreach (var (guid, ctx) in _contexts)
+        {
+            if (!ctx.NormalRules || ctx.Identity is not { } id) continue;   // cb:fold only leveling characters are kept
+            string memory = MangosSuperUI.BotLogic.Data.BotMemory.Write(id);
+            if (!_memories.TryGetValue(guid, out var last) || last != memory) changed.Add((guid, memory));
+        }
+        if (changed.Count == 0) return;   // cb:fold nothing new
+        try
+        {
+            using var conn = _db.Admin();
+            foreach (var (guid, memory) in changed)
+            {
+                await conn.ExecuteAsync("INSERT INTO bot_memory (bot_guid, memory) VALUES (@guid, @memory) ON DUPLICATE KEY UPDATE memory = VALUES(memory)",
+                    new { guid, memory });
+                _memories[guid] = memory;
+            }
+        }
+        catch (Exception ex)
+        {
+            CircuitTrace.Hit(0, "host: memory save failed");
+            _logger.LogWarning(ex, "BotBrain: failed to save the memory of {Count} bot(s)", changed.Count);
+        }
+    }
+
+    /// <summary>The dungeons of the leveling parties; set at start, once the book is loaded.</summary>
+    public MangosSuperUI.BotLogic.Data.DungeonBook? Dungeons { get; set; }
+
+    // Visits written down before a restart, by tank, until their party is here again; and what was written last (FAULTS 119).
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, MangosSuperUI.BotLogic.Data.DungeonVisit> _visitsToResume = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, string> _visitNotes = new();
+    private DateTime _visitsSavedUtc;
+
+    private async Task LoadVisitsAsync()
+    {
+        if (Dungeons == null) return;   // cb:fold no book, no dungeons
+        try
+        {
+            using var conn = _db.Admin();
+            foreach (string note in await conn.QueryAsync<string>("SELECT visit FROM dungeon_visit"))
+                if (Dungeons.Reopen(note, DateTime.UtcNow) is { } visit)
+                {
+                    CircuitTrace.Hit(visit.TankGuid, "host: a dungeon visit from before the restart", visit.Entry.Map);
+                    _visitsToResume[visit.TankGuid] = visit;
+                }
+        }
+        catch (Exception ex) { _logger.LogWarning(ex, "BotBrain: the dungeon visits could not be read"); }
+    }
+
+    /// <summary>Before anybody gets an order: a party goes on with the visit it was on, and a party that stands inside without one takes it up.</summary>
+    private void ResumeVisits(IReadOnlyDictionary<int, BotContext> contexts)
+    {
+        if (Dungeons == null) return;   // cb:fold no book, no dungeons
+        foreach (var group in _groupManager.GetAllGroups())
+        {
+            var members = group.MemberGuids.Select(g => contexts.TryGetValue(g, out var m) ? m : null).OfType<BotContext>().ToList();
+            if (group.Plan.Dungeon is { Unknown: true, Steps: 0 } held && members.Count == group.MemberGuids.Count)
+                held.TankGuid = DungeonDriver.TankOf(members).Guid;   // cb:fold taken up when only some were back: now the tank is known
+            if (group.Plan.Dungeon != null) continue;   // cb:fold on a visit already
+            foreach (int guid in group.MemberGuids)
+                if (_visitsToResume.TryRemove(guid, out var known))
+                {
+                    CircuitTrace.Hit(guid, "host: dungeon visit goes on after a restart", known.Next);
+                    group.Plan.Dungeon = known;
+                    _logger.LogInformation("BotBrain: group {Group} goes on with {Dungeon} at boss {Boss}: {Pulls} pulls, {Deaths} deaths, {Wipes} wipes so far",
+                        group.GroupId, known.Entry.Name, known.Next + 1, known.Pulls, known.Deaths, known.Wipes);
+                    break;
+                }
+            if (group.Plan.Dungeon != null) continue;   // cb:fold just taken up
+            if (DungeonDriver.StandsInside(members, group.MemberGuids.Count) is not { } map) continue;   // cb:fold not in a dungeon
+            var tank = DungeonDriver.TankOf(members);
+            if (Dungeons.Open(map, tank.Guid, new Vec4(tank.Pos.X, tank.Pos.Y, tank.Pos.Z, tank.MapId), out _) is not { } visit) continue;   // cb:fold not in the book
+            visit.Unknown = true;
+            CircuitTrace.Hit(tank.Guid, "host: a party inside a dungeon without a visit takes it up", map);
+            group.Plan.Dungeon = visit;
+            _logger.LogInformation("BotBrain: group {Group} stands in {Dungeon} without a visit and takes it up, tank {Tank}", group.GroupId, visit.Entry.Name, tank.Name);
+        }
+    }
+
+    private async Task SaveVisitsAsync(DateTime now)
+    {
+        if (now - _visitsSavedUtc < TimeSpan.FromSeconds(2)) return;   // cb:fold pacing
+        _visitsSavedUtc = now;
+        var going = _groupManager.GetAllGroups().Select(g => g.Plan.Dungeon).OfType<MangosSuperUI.BotLogic.Data.DungeonVisit>().ToList();
+        var changed = going.Where(v => !_visitNotes.TryGetValue(v.TankGuid, out var last) || last != MangosSuperUI.BotLogic.Data.DungeonVisit.Write(v.Note(default))).ToList();
+        var over = _visitNotes.Keys.Where(tank => going.All(v => v.TankGuid != tank)).ToList();
+        if (changed.Count == 0 && over.Count == 0) return;   // cb:fold nothing new
+        try
+        {
+            using var conn = _db.Admin();
+            foreach (var v in changed)
+            {
+                string note = MangosSuperUI.BotLogic.Data.DungeonVisit.Write(v.Note(default));
+                await conn.ExecuteAsync("INSERT INTO dungeon_visit (tank_guid, visit) VALUES (@tank, @visit) ON DUPLICATE KEY UPDATE visit = VALUES(visit)",
+                    new { tank = v.TankGuid, visit = MangosSuperUI.BotLogic.Data.DungeonVisit.Write(v.Note(now)) });
+                _visitNotes[v.TankGuid] = note;
+            }
+            foreach (int tank in over)
+            {
+                await conn.ExecuteAsync("DELETE FROM dungeon_visit WHERE tank_guid = @tank", new { tank });
+                _visitNotes.TryRemove(tank, out _);
+            }
+        }
+        catch (Exception ex)
+        {
+            CircuitTrace.Hit(0, "host: dungeon visit save failed");
+            _logger.LogWarning(ex, "BotBrain: failed to write down {Count} dungeon visit(s)", changed.Count);
+        }
+    }
+
     private async Task RunBrainTicksAsync()
     {
         DateTime now = DateTime.UtcNow;
+        await SaveMemoriesAsync(now);
+        await SaveVisitsAsync(now);
+        if (_brainEnabled) await RefreshRaidRosterAsync(now);   // cb:fold roster read; outcomes probed inside
 
         // Build the exact sensory-safe roster once for both decision layers. A
         // stale member is absent from the god-bot pre-pass as well as its own
@@ -1314,8 +1480,9 @@ public class BotBrainService : BackgroundService
                 }
 
                 var groupContexts = revalidatedContexts
-                    .Where(kvp => !kvp.Value.HasUnreleasedControlFence)
+                    .Where(kvp => !kvp.Value.HasUnreleasedControlFence && MayDrive(kvp.Key, _raidRoster))
                     .ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
+                ResumeVisits(groupContexts);
                 GroupCoordinator.Update(groupContexts, _groupManager, _quests, _safety, _spawns, _driver.QuestPlanner, _zoneData);   // cb:fold god-bot pre-pass, probed inside GroupCoordinator
             }
             finally
@@ -1375,7 +1542,12 @@ public class BotBrainService : BackgroundService
                 CircuitTrace.BeginTick(kvp.Key);
                 try
                 {
-                    if (_brainEnabled)
+                    if (_brainEnabled && !MayDrive(kvp.Key, _raidRoster))
+                    {
+                        CircuitTrace.Hit(kvp.Key, "host: sense only (raid roster, or roster unread)");
+                        kvp.Value.Sense(snap);
+                    }
+                    else if (_brainEnabled)
                         await _driver.TickAsync(kvp.Value, snap);   // cb:fold spine tick, probed throughout BotBrain
                     else
                     {
@@ -1426,6 +1598,40 @@ public class BotBrainService : BackgroundService
             ctx.Name, ctx.Guid, age.TotalSeconds);
     }
 
+    // ==================== Raid roster ====================
+    // Whoever is in a native raid group belongs to the raid autopilot: its gear, clocks and saves are kept by that
+    // campaign, and a parked raid stands online for weeks beside characters that quest (vanilla leveling campaign,
+    // 2026-12-27). The brain senses them and gives them no order.
+    private volatile HashSet<int>? _raidRoster;
+    private DateTime _raidRosterReadUtc = DateTime.MinValue;
+    private const double RAID_ROSTER_READ_SEC = 15;
+
+    /// <summary>May the brain give this character orders? Not a raid member, and nobody before the roster was read.</summary>
+    internal static bool MayDrive(int guid, IReadOnlySet<int>? raidRoster) => raidRoster != null && !raidRoster.Contains(guid);
+
+    private async Task RefreshRaidRosterAsync(DateTime now)
+    {
+        if ((now - _raidRosterReadUtc).TotalSeconds < RAID_ROSTER_READ_SEC) return;   // cb:fold read cadence
+        _raidRosterReadUtc = now;
+        try
+        {
+            using var conn = _db.Characters();
+            var fresh = (await conn.QueryAsync<int>(
+                "SELECT gm.member_guid FROM group_member gm JOIN `groups` g ON g.group_id = gm.group_id WHERE g.is_raid = 1")).ToHashSet();
+            if (_raidRoster == null || !_raidRoster.SetEquals(fresh))
+            {
+                CircuitTrace.Hit(0, "host: raid roster read", fresh.Count);
+                _logger.LogInformation("BotBrain: {Count} raid member(s) are left to the raid autopilot", fresh.Count);
+            }
+            _raidRoster = fresh;
+        }
+        catch (Exception ex)
+        {
+            CircuitTrace.Hit(0, "host: raid roster unreadable, last one kept");
+            _logger.LogWarning(ex, "BotBrain: raid roster unreadable; {State}", _raidRoster == null ? "nobody is driven" : "the last one stands");
+        }
+    }
+
     private void HoldForIncompatibleBridgeProtocol(BotContext ctx, int bridgeProtocol)
     {
         ctx.CombatDirective = CombatDirective.None;
@@ -1452,6 +1658,24 @@ public class BotBrainService : BackgroundService
     /// </summary>
     private async Task InitializeBotAsync(int guid, BotState bs)
     {
+        // Guid reuse: drop state left by an earlier character on this guid before loading any of it.
+        try
+        {
+            using var idConn = _db.Admin();
+            int stale = await MangosSuperUI.BotLogic.Data.BotIdentityGuard.ClaimAsync(idConn, guid, bs.Name);
+            if (stale > 0)
+            {
+                CircuitTrace.Hit(guid, "host: guid has a new owner, old rows cleared", stale);
+                _logger.LogInformation("BotBrain: guid {Guid} now belongs to {Name}; cleared {Rows} row(s) left by its previous character",
+                    guid, bs.Name, stale);
+            }
+        }
+        catch (Exception ex)
+        {
+            CircuitTrace.Hit(guid, "host: identity check failed");
+            _logger.LogWarning(ex, "BotBrain: identity check failed for bot {Guid} - continuing", guid);
+        }
+
         // Try to load persisted personality from the admin DB.
         BotPersonality? personality = null;
         try
@@ -1541,6 +1765,25 @@ public class BotBrainService : BackgroundService
         {
             CircuitTrace.Hit(guid, "host: completed-quest hydration failed");
             _logger.LogWarning(ex, "BotBrain: failed to hydrate completed quests for bot {Guid}", guid);
+        }
+
+        try
+        {
+            using var memConn = _db.Admin();
+            string? memory = await memConn.ExecuteScalarAsync<string?>("SELECT memory FROM bot_memory WHERE bot_guid = @Guid", new { Guid = guid });
+            int aside = MangosSuperUI.BotLogic.Data.BotMemory.Read(bot, memory, DateTime.UtcNow);
+            if (memory != null)
+            {
+                CircuitTrace.Hit(guid, "host: memory of defeats restored", aside);
+                _memories[guid] = MangosSuperUI.BotLogic.Data.BotMemory.Write(bot);
+                _logger.LogInformation("BotBrain: {Name} remembers {Aside} quest(s) put aside, {Defeats} defeat(s), {Spots} spot(s)",
+                    bs.Name, aside, bot.QuestFailStreak.Count, bot.PathBlacklist.Count);
+            }
+        }
+        catch (Exception ex)
+        {
+            CircuitTrace.Hit(guid, "host: memory load failed");
+            _logger.LogWarning(ex, "BotBrain: failed to load the memory of bot {Guid}", guid);
         }
 
         _bots[guid] = bot;

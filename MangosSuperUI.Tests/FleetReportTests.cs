@@ -74,13 +74,11 @@ public sealed class FleetReportTests
     {
         // The bounded selector is a set, so its comparer must be a TOTAL order.
         // Without the guid tie-break, one of these two would be silently dropped.
-        var bots = new[] { Bot(11, "Same"), Bot(12, "Same"), Bot(13, "Later") };
+        var bots = new[] { Bot(12, "Same"), Bot(13, "Zulu"), Bot(11, "Same") };
 
         string report = FleetReport.RenderDetailed(bots, maxRows: 2);
 
-        Assert.Equal(2, CountRows(report));
-        Assert.Contains("[11]", report);
-        Assert.Contains("[12]", report);
+        Assert.Equal(new[] { 11, 12 }, RowGuids(report));
     }
 
     [Fact]

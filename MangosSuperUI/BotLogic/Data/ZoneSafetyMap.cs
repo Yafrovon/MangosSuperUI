@@ -27,6 +27,21 @@ public enum Team { Alliance = 0, Horde = 1 }
 
 public class ZoneSafetyMap
 {
+    // Which ground can be reached on foot from where (2026-12-27, from the TBC brain). Kalimdor
+    // is the one vanilla map in several pieces: Darkshore stops at X 8333, Teldrassil starts at
+    // 8438, west of Moonglade and Winterspring. Rut'theran is below the tree and uses the
+    // Darnassus portal. Neither the boat nor that portal is a walk. This is a coarse filter,
+    // not a substitute for the core's local pathfinder.
+    private enum KalimdorRegion { Mainland, Teldrassil, RutTheran }
+    private static KalimdorRegion Region1(float x, float y)
+    {
+        if (x < 8400 || y < 0) return KalimdorRegion.Mainland;
+        return x < 9000 ? KalimdorRegion.RutTheran : KalimdorRegion.Teldrassil;
+    }
+
+    internal static bool SameLandmass(int map, float x, float y, int otherMap, float otherX, float otherY)
+        => map == otherMap && (map != 1 || Region1(x, y) == Region1(otherX, otherY));
+
     private readonly ConnectionFactory _db;
     private readonly ILogger<ZoneSafetyMap> _logger;
 
@@ -189,7 +204,7 @@ public class ZoneSafetyMap
         int mapId, float botX, float botY, int botLevel, float maxRadiusYards, Team team,
         int lowOffset = 5, int highOffset = 2, int dangerCeil = 3,
         int minSpawn = 1, int maxSpawn = 40,
-        Func<float, float, bool>? reject = null)
+        Func<float, float, bool>? reject = null, bool onLand = false)
     {
         if (!TeamGrid(team).TryGetValue(mapId, out var grid)) return null;
 
@@ -209,6 +224,7 @@ public class ZoneSafetyMap
             {
                 var cell = grid[ix, iy];
                 if (cell.SpawnCount < minSpawn || cell.SpawnCount > maxSpawn) continue;
+                if (onLand && cell.WaterCount * 2 >= cell.SpawnCount) continue; // fish: nobody on foot hunts them
                 if (cell.MaxLevel > ceilLvl) continue;                          // a red mob lives here
                 if (cell.AvgLevel < loLvl || cell.AvgLevel > hiLvl) continue;   // grey or too hot on average
 
@@ -676,6 +692,7 @@ public class ZoneSafetyMap
                     ct.level_min AS MinLevel,
                     ct.level_max AS MaxLevel,
                     ct.flags_extra AS FlagsExtra,
+                    ct.inhabit_type AS Inhabit,
                     ft.hostile_mask AS HostileMask
                 FROM creature c
                 JOIN creature_template ct ON ct.entry = c.id AND ct.patch = 0
@@ -716,7 +733,7 @@ public class ZoneSafetyMap
 
             static void AddSpawn(Dictionary<int, Dictionary<(int ix, int iy), CellAccum>> accum,
                                  int mapId, int ix, int iy, float x, float y, float z,
-                                 float avgLvl, int maxLvl)
+                                 float avgLvl, int maxLvl, bool swims)
             {
                 if (!accum.TryGetValue(mapId, out var mapAccum))
                 {
@@ -735,6 +752,7 @@ public class ZoneSafetyMap
                 cell.MinZ = MathF.Min(cell.MinZ, z);
                 cell.MaxZ = MathF.Max(cell.MaxZ, z);
                 cell.Count++;
+                if (swims) cell.Water++;
                 if (maxLvl > cell.MaxLevel) cell.MaxLevel = maxLvl;
                 cell.Levels[Math.Clamp(maxLvl, 1, 63)]++;   // threat histogram keys the spawn's MAX level (danger is worst-case)
             }
@@ -765,12 +783,13 @@ public class ZoneSafetyMap
                 long flagsExtra = Convert.ToInt64(r.FlagsExtra);   // may be a wide/unsigned column; widen before masking
                 bool isGuard = (flagsExtra & CREATURE_FLAG_EXTRA_GUARD) != 0;
                 float avgLvl = (minLvl + maxLvl) / 2f;
+                bool swims = Convert.ToInt32(r.Inhabit) == 2;       // in the water only
 
                 var (ix, iy) = WorldToGrid(x, y);
                 if (ix < 0 || ix >= GRID_DIM || iy < 0 || iy >= GRID_DIM) continue;
 
-                if ((hostileMask & 3) != 0) { AddSpawn(accumByTeam[(int)Team.Alliance], mapId, ix, iy, x, y, z, avgLvl, maxLvl); allianceContribs++; }
-                if ((hostileMask & 5) != 0) { AddSpawn(accumByTeam[(int)Team.Horde],    mapId, ix, iy, x, y, z, avgLvl, maxLvl); hordeContribs++; }
+                if ((hostileMask & 3) != 0) { AddSpawn(accumByTeam[(int)Team.Alliance], mapId, ix, iy, x, y, z, avgLvl, maxLvl, swims); allianceContribs++; }
+                if ((hostileMask & 5) != 0) { AddSpawn(accumByTeam[(int)Team.Horde],    mapId, ix, iy, x, y, z, avgLvl, maxLvl, swims); hordeContribs++; }
                 if (isGuard)   // guard-flagged → mark the ENEMY team's guard set (same bucketing as the grid)
                 {
                     if ((hostileMask & 3) != 0) AddGuardCell(_guardCellsByTeam[(int)Team.Alliance], mapId, ix, iy);
@@ -797,6 +816,7 @@ public class ZoneSafetyMap
                             MaxZ = cell.MaxZ,
                             MaxLevel = cell.MaxLevel,
                             SpawnCount = cell.Count,
+                            WaterCount = cell.Water,
                             LevelCounts = cell.Levels
                         };
                     }
@@ -854,6 +874,7 @@ public class ZoneSafetyMap
         public float MinZ, MaxZ;
         public int MaxLevel;
         public int SpawnCount;
+        public int WaterCount;      // of these, creatures that never leave the water
 
         // Per-level spawn histogram (index = level 1..63), populated cells only (null when empty).
         // Added 2026-07-04 (round 4/5): the (avg, max, count) aggregate cannot distinguish "twenty
@@ -871,7 +892,7 @@ public class ZoneSafetyMap
         public float TotalX, TotalY, TotalZ;
         public float MinZ = float.MaxValue;
         public float MaxZ = float.MinValue;
-        public int Count;
+        public int Count, Water;
         public int MaxLevel;
         public int[] Levels = new int[64];   // per-level spawn counts (see CellData.LevelCounts)
     }

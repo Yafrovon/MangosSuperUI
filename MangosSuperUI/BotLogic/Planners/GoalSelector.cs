@@ -185,9 +185,9 @@ public sealed class GoalSelector
         bool groupHandlingVendor = ctx.GroupOrder.Phase == GroupPhase.GroupVendor;
         if (!groupHandlingVendor
             && !(ctx.Identity?.VendorCooldownUntil is DateTime vc && DateTime.UtcNow < vc)
-            && (ctx.Durability < DurabilityVendorThreshold || ctx.FreeSlots <= 0))
+            && (ctx.RepairDueBelow(DurabilityVendorThreshold) || ctx.FreeSlots <= 0 || ctx.SupplyTripDue(DateTime.UtcNow)))
         {
-            ctx.GoalReason = ctx.Durability < DurabilityVendorThreshold ? "repair" : "bags-full";
+            ctx.GoalReason = ctx.RepairDueBelow(DurabilityVendorThreshold) ? "repair" : ctx.FreeSlots <= 0 ? "bags-full" : "supplies";
             CircuitTrace.HitNote(ctx.Guid, "goal: self-maintenance trigger", ctx.GoalReason);
             return Goal.Maintenance;
         }
@@ -208,7 +208,8 @@ public sealed class GoalSelector
         // phase and stays with the team (grinding the latched objective if one's embedded) until every
         // trainee returns. This is also why a grouped bot no longer solo-trains at spawn or mid-fight:
         // outside GroupTrain, the group phase preempts the training trigger unconditionally.
-        bool groupTrainWindow = ctx.GroupOrder.Phase == GroupPhase.GroupTrain
+        // Under normal rules the leave holds for a moment longer: the first one to set out ends the phase for all others.
+        bool groupTrainWindow = (ctx.GroupOrder.Phase == GroupPhase.GroupTrain && !ctx.NormalRules || DateTime.UtcNow < ctx.TrainLeaveUntil)
                                  && ctx.Identity is { HasUnlearnedSpells: true };
         if (ctx.GroupOrder.IsActive && !groupTrainWindow)
         {
@@ -269,7 +270,7 @@ public sealed class GoalSelector
                 var glPick = _quests.GetAvailableQuests(
                         QuestGraphLoader.RaceToBitmask(glId.Race),
                         QuestGraphLoader.ClassToBitmask(glId.ClassId),
-                        glId.Level, glId.CompletedQuestIds)
+                        glId.Level, glId.CompletedQuestIds, at: glId.At)
                     .Where(q => QuestPlanner.IsPickable(q, glId)).ToList();
                 int glTier = QuestPlanner.ReachTier(glPick, glId, ctx.Pos.X, ctx.Pos.Y, ctx.MapId, ctx.ZoneId);
                 if (glTier >= 0 && glPick.Any(q => QuestPlanner.InReach(q, ctx.Pos.X, ctx.Pos.Y, ctx.MapId,
@@ -308,7 +309,7 @@ public sealed class GoalSelector
 
         int raceBit = QuestGraphLoader.RaceToBitmask(id.Race);
         int classBit = QuestGraphLoader.ClassToBitmask(id.ClassId);
-        var avail = _quests.GetAvailableQuests(raceBit, classBit, id.Level, id.CompletedQuestIds);
+        var avail = _quests.GetAvailableQuests(raceBit, classBit, id.Level, id.CompletedQuestIds, at: id.At);
 
         // Range gate (OPEN #1) — same map + within the level/zone cap, with a WIDENING scan:
         // if nothing is pickable at the baseline radius, escalate the reach tier so a bot that

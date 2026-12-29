@@ -32,6 +32,13 @@ public class BotBrainDbInit
         {
             using var conn = _db.Admin();
 
+            // --- bot_identity (which character owns each guid's per-bot state; see BotIdentityGuard) ---
+            await conn.ExecuteAsync(BotIdentityGuard.CreateTableSql);
+            await conn.ExecuteAsync(BotMemory.CreateTableSql);
+            await conn.ExecuteAsync(DungeonVisit.CreateTableSql);
+            using (var chars = _db.Characters())
+                await BotIdentityGuard.SeedAsync(conn, chars);
+
             // --- bot_personality ---
             await conn.ExecuteAsync(@"
                 CREATE TABLE IF NOT EXISTS bot_personality (

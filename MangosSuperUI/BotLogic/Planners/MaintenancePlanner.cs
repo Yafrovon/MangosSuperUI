@@ -178,7 +178,7 @@ public sealed class MaintenancePlanner : IBotPlanner
     // when the bot is a level or two stronger. The unified streak (BotIdentity.QuestFailStreak) is
     // also bumped by a hard MOVE failure in QuestPlanner, so death + no_path share one cap. (The
     // SAME-SPOT physical loop that triggers the graveyard port is a SEPARATE axis — DeathLoopStreak.)
-    private const int QuestFailCap = 3;   // was 1 -- keep in sync with QuestPlanner; one death over-shelved into grind-lock
+    // The cap itself: QuestPlanner.FailCap. Was 1; one death over-shelved into grind-lock.
     private const int QuestDeathDeferMinutes = 60;
 
     // ── Death-cluster escape (goal-agnostic) ──
@@ -224,6 +224,14 @@ public sealed class MaintenancePlanner : IBotPlanner
     private const double VendorDoneCooldownSec = 90;   // after a completed trip, let STATE durability/slots refresh before re-triggering
     private const float VendorArriveYards = 15f;  // C++ finds the NPC within 15yd — must be this close to sell/repair
     private const int SellKeepQuality = 2;    // misc keeps green+; C++ temporarily sells recipes until bots join the simulated economy
+
+    // Normal rules (2026-12-27): the Core sells provisions within 5 yards of the merchant, by itself.
+    private const float CounterYards = 5f;
+    private const double SupplyStandSec = 20;                 // purse, bags or stock may not allow it: never stand longer
+    private const double ShopBeyondReachMin = 60;
+    private static readonly TimeSpan SupplyTripEvery = TimeSpan.FromMinutes(20);
+    private static readonly TimeSpan SupplySearchEvery = TimeSpan.FromMinutes(10);
+    private const double LongDeadSec = 1200;
 
     internal static double VendorCompletionCooldownSeconds(bool nothingToSell)
         => nothingToSell ? VendorGiveupCooldownSec : VendorDoneCooldownSec;
@@ -308,7 +316,8 @@ public sealed class MaintenancePlanner : IBotPlanner
                 id.DeathLoopStreak = deathLoop ? id.DeathLoopStreak + 1 : 0;
             }
 
-            var deathPos = new Vec4(ctx.Pos.X, ctx.Pos.Y, ctx.Pos.Z, ctx.MapId);
+            // Under normal rules a release can precede the first dead STATE: then the ghost stands elsewhere already.
+            var deathPos = ctx.FallenAt;
             id?.RecordDeath(deathPos.X, deathPos.Y, deathPos.Map);  // durable; also feeds QuestPlanner shelving
 
             // Goal-agnostic death-cluster: count deaths in the rolling window (any spot, any goal).
@@ -326,7 +335,7 @@ public sealed class MaintenancePlanner : IBotPlanner
             // core's dynamic visibility and "despawned" the zone for real players (FINDING_010).
             int hearthDeaths = id?.RecordHearthDeathAndCount(HearthWindowSec) ?? 0;
             var racialHome = id != null ? BotIdentity.HomeFor(id.Race, id.Level) : (X: 0f, Y: 0f, Z: 0f, Map: -1);
-            bool hearthEscape = hearthDeaths >= HearthDeathCap && racialHome.Map == ctx.MapId && !ctx.InPlayerParty;
+            bool hearthEscape = hearthDeaths >= HearthDeathCap && racialHome.Map == ctx.MapId && !ctx.InPlayerParty && !ctx.NormalRules;
 
             // On a same-spot loop, blacklist the pocket so the QuestPlanner stops ROUTING
             // back here until the bot out-levels it (clears at danger-3). This only steers
@@ -351,7 +360,7 @@ public sealed class MaintenancePlanner : IBotPlanner
                 CircuitTrace.Hit(ctx.Guid, "maint: death blamed on quest", blamed);
                 int fails = id.QuestFailStreak.GetValueOrDefault(blamed, 0) + 1;
                 id.QuestFailStreak[blamed] = fails;
-                if (fails >= QuestFailCap)
+                if (fails >= QuestPlanner.FailCap(ctx))
                 {
                     CircuitTrace.Hit(ctx.Guid, "maint: quest fail cap hit, shelving quest", fails);
                     id.DeferQuest(blamed, TimeSpan.FromMinutes(QuestDeathDeferMinutes));
@@ -363,7 +372,7 @@ public sealed class MaintenancePlanner : IBotPlanner
                 {
                     CircuitTrace.Hit(ctx.Guid, "maint: quest death below cap", fails);
                     _log.LogInformation("[REZ] {Name} death blamed on quest [{Q}] (streak {N}/{Cap})",
-                        ctx.Name, blamed, fails, QuestFailCap);
+                        ctx.Name, blamed, fails, QuestPlanner.FailCap(ctx));
                 }
             }
             ctx.DeathBlameQuestId = null;
@@ -392,7 +401,7 @@ public sealed class MaintenancePlanner : IBotPlanner
                 HearthEscape = hearthEscape   // FINDING_008: persistent loop → port to racial start, not the graveyard
             };
             ctx.Service = null;   // drop any in-flight vendor trip — recovery owns the bot; re-evaluate after heal
-            ctx.SetStep("rez_wait");
+            ctx.SetStep(ctx.NormalRules ? "corpse_run" : "rez_wait");
             _log.LogInformation("[REZ] {Name} DEATH @ ({X:F0},{Y:F0})@{Map} loop={Loop} streak={Streak} recent={Recent}{Cluster}{Rapid}{Hearth} (deaths={Deaths} hearthWin={HearthN})",
                 ctx.Name, deathPos.X, deathPos.Y, deathPos.Map, deathLoop, id?.DeathLoopStreak ?? 0,
                 recentDeaths, deathCluster ? " CLUSTER" : "", rapidRedeath ? " RAPID" : "", hearthEscape ? " HEARTH" : "",
@@ -401,6 +410,8 @@ public sealed class MaintenancePlanner : IBotPlanner
         }
 
         var m = ctx.Maintenance;
+
+        if (ctx.NormalRules) return AwaitCorpseRun(ctx, m);
 
         // RESURRECT WAIT blew its deadline (RESPAWN never arrived) → re-issue.
         if (failure != null && m.RezSent)
@@ -529,6 +540,25 @@ public sealed class MaintenancePlanner : IBotPlanner
         return SendResurrect(ctx, m);
     }
 
+    // ── Dead under normal rules (2026-12-27) ──
+    // The Core waits for a friend who can resurrect, else releases, runs back, reclaims or uses the spirit
+    // healer. Nothing is sent, also not when no CORPSE_RUN arrives (a web app started after the death). RezSent
+    // puts the healing phase behind the return to life, as after a revival by command.
+    private StepResult AwaitCorpseRun(BotContext ctx, MaintenanceScratch m)
+    {
+        m.RezSent = true;
+        if (ctx.Step != "corpse_run") { CircuitTrace.Hit(ctx.Guid, "maint: dead under normal rules, the Core brings it back"); ctx.SetStep("corpse_run"); }
+        CircuitTrace.Hit(ctx.Guid, "maint: holding for the corpse run", ctx.RunningToCorpse ? 1 : 0);
+        if (!m.LongDeadLogged && (DateTime.UtcNow - m.DeadSinceUtc).TotalSeconds > LongDeadSec)
+        {
+            CircuitTrace.Hit(ctx.Guid, "maint: corpse run takes very long, reported once");
+            m.LongDeadLogged = true;
+            _log.LogWarning("[GRAVE] {Name} has been dead for {Min:F0} minutes @ ({X:F0},{Y:F0})@{Map}, still waiting for the Core",
+                ctx.Name, LongDeadSec / 60, ctx.Pos.X, ctx.Pos.Y, ctx.MapId);
+        }
+        return StepResult.Wait();
+    }
+
     // ── Vendor / repair errand (ported from EconomyDomain, on the WAIT spine) ──
     // route → sell → repair → done, all driven from PlanNext while ALIVE under
     // Goal.Maintenance. State rides ctx.Service (nulled on a death tick and on finish, so
@@ -606,8 +636,22 @@ public sealed class MaintenancePlanner : IBotPlanner
 
             // Below the repair floor a sell-only vendor is useless — hard-require an armorer
             // so the bot can't keep walking to the nearest food vendor while durability latches.
-            bool requireRepair = ctx.Durability < RepairRequiredBelowDurability;
-            var vendor = _zoneData.GetNearestVendor(ctx.ZoneId, ctx.MapId, ctx.Pos.X, ctx.Pos.Y, ctx.Level, requireRepair);
+            bool requireRepair = ctx.RepairDueBelow(RepairRequiredBelowDurability);
+            // Only provisions are missing: the merchant is chosen by what he sells, and the trip counts from now,
+            // however it ends. Otherwise an empty purse would send this one to the same counter again and again.
+            bool forSupplies = !ctx.RepairDueBelow(DurabilityVendorThreshold) && ctx.FreeSlots > 0;
+            var now = DateTime.UtcNow;
+            var closed = ctx.Identity?.ClosedShops(now);
+            if (forSupplies) { CircuitTrace.Hit(ctx.Guid, "maint: supplies run low, looking for a merchant", ctx.SupplyNeed); ctx.NextSupplyTripUtc = now + SupplyTripEvery; }
+            var vendor = forSupplies
+                ? _zoneData.OwnSupplyVendor(ctx, closed)
+                : _zoneData.GetNearestVendor(ctx.ZoneId, ctx.MapId, ctx.Pos.X, ctx.Pos.Y, ctx.Level, requireRepair, BotIdentity.PlayerGroupMask(ctx.Identity?.Race), avoidAlso: closed);
+            if (vendor == null && forSupplies)
+            {
+                CircuitTrace.Hit(ctx.Guid, "maint: no merchant with affordable supplies near");
+                ctx.NextSupplyTripUtc = now + SupplySearchEvery;
+                return StepResult.Complete();
+            }
             if (vendor == null)
             {
                 CircuitTrace.Hit(ctx.Guid, "maint: no vendor found, giving up");
@@ -630,6 +674,7 @@ public sealed class MaintenancePlanner : IBotPlanner
                 TargetPos = target,
                 CanRepair = vendor.CanRepair,
                 Phase = VendorPhase.Route,
+                Nearest = startDist,
                 StartedUtc = DateTime.UtcNow
             };
             ctx.SetStep("vendor_route");
@@ -645,6 +690,7 @@ public sealed class MaintenancePlanner : IBotPlanner
         {
             case VendorPhase.Route: CircuitTrace.Hit(ctx.Guid, "maint: advancing vendor route phase"); return RouteStep(ctx, sv, failure);
             case VendorPhase.Sell: CircuitTrace.Hit(ctx.Guid, "maint: advancing vendor sell phase"); return SellStep(ctx, sv, failure);
+            case VendorPhase.Supply: CircuitTrace.Hit(ctx.Guid, "maint: standing at the counter for supplies", ctx.SupplyNeed); return SupplyStep(ctx, sv);
             case VendorPhase.Repair: CircuitTrace.Hit(ctx.Guid, "maint: advancing vendor repair phase"); return RepairStep(ctx, sv, failure);   // REPAIR_ACK / REPAIR_FAIL / deadline
             default: CircuitTrace.Hit(ctx.Guid, "maint: unknown vendor phase, finishing"); return FinishVendor(ctx);
         }
@@ -665,7 +711,7 @@ public sealed class MaintenancePlanner : IBotPlanner
             {
                 CircuitTrace.Hit(ctx.Guid, "maint: approach no_path near vendor", sv.RouteFails + 1);
                 sv.RouteFails++;
-                switch (TeleportAssist.Decide(sv.RouteFails, ctx.Pos, sv.TargetPos, ctx.MapId))
+                switch (TeleportAssist.Decide(sv.RouteFails, ctx.Pos, sv.TargetPos, ctx.MapId, ctx.NormalRules))
                 {
                     case TeleportAssist.TpDecision.Teleport:
                         CircuitTrace.Hit(ctx.Guid, "maint: teleport-assist hop to vendor issued");
@@ -679,12 +725,32 @@ public sealed class MaintenancePlanner : IBotPlanner
                 }
             }
 
+            // On foot, with fights and rests on the way, 550 yards take longer than one leg allows (Dec 28, 2026: six of
+            // fourteen trips given up half way). Whoever has come nearer goes on.
+            float left = ctx.Pos.Dist2D(sv.TargetPos.Pos);
+            if (ctx.NormalRules && failure.Reason == "deadline" && left < sv.Nearest - 25f)
+            {
+                CircuitTrace.Hit(ctx.Guid, "maint: walk took long but came nearer, going on", left);
+                sv.Nearest = left;
+                return MoveToVendor(sv);
+            }
+
             _log.LogInformation("[VENDOR] {Name} route FAILED reason={Reason} (target entry={Entry} @ ({TX:F0},{TY:F0})) → giveup",
                 ctx.Name, failure.Reason, sv.TargetNpcEntry, sv.TargetPos.X, sv.TargetPos.Y);
+            if (failure.Reason is "no_path" or "empty_path" or "path_unsafe" or "too_strong" or "no_way") ShopBeyondReach(ctx, sv);
             return GiveUp(ctx, $"route {failure.Reason}");
         }
 
         float dist = ctx.Pos.Dist2D(sv.TargetPos.Pos);
+
+        // The walk ended within the old reach but not at the counter, where provisions are sold: one more leg,
+        // then it is as near as it gets.
+        if (ctx.NormalRules && dist > CounterYards && dist <= VendorArriveYards && !sv.NearEnough)
+        {
+            CircuitTrace.Hit(ctx.Guid, "maint: short of the counter, one more leg", dist);
+            sv.NearEnough = true;
+            return MoveToVendor(sv);
+        }
 
         if (dist <= VendorArriveYards)
         {
@@ -701,11 +767,12 @@ public sealed class MaintenancePlanner : IBotPlanner
             return StepResult.Send(cmd, "SELL_ACK", TimeSpan.FromSeconds(VendorAckDeadlineSec));
         }
 
-        if ((DateTime.UtcNow - sv.StartedUtc).TotalSeconds > VendorRouteGiveupSec)
+        if ((DateTime.UtcNow - sv.StartedUtc).TotalSeconds > (ctx.NormalRules ? 900 : VendorRouteGiveupSec))
         {
             CircuitTrace.Hit(ctx.Guid, "maint: never arrived at vendor, giving up", dist);
             _log.LogInformation("[VENDOR] {Name} NEVER ARRIVED — closest approach {Dist:F1}yd (gate {Gate}) after {Sec:F0}s (target entry={Entry}) → giveup",
                 ctx.Name, dist, VendorArriveYards, (DateTime.UtcNow - sv.StartedUtc).TotalSeconds, sv.TargetNpcEntry);
+            ShopBeyondReach(ctx, sv);
             return GiveUp(ctx, "never arrived");
         }
 
@@ -739,9 +806,11 @@ public sealed class MaintenancePlanner : IBotPlanner
         // [VENDOR] point 4 — SELL_ACK (or its 30s deadline) landed. bag AFTER the sell is the
         // tell for "vendored but freed nothing" (all-protected / all-kept-quality bags): if
         // bag is still 0 here, the sell ran but didn't help → the bot re-triggers after cooldown.
+        // Paid repairs: whoever was refused a moment ago does not ask again, and whole gear needs no smith.
+        bool repair = sv.CanRepair && (!ctx.NormalRules || ctx.RepairDueBelow(100));
         _log.LogInformation("[VENDOR] {Name} SELL done bag={Bag} dur={Dur} canRepair={Rep} → {Next}",
-            ctx.Name, ctx.FreeSlots, ctx.Durability, sv.CanRepair, sv.CanRepair ? "REPAIR_AT_NPC" : "finish");
-        if (sv.CanRepair)
+            ctx.Name, ctx.FreeSlots, ctx.Durability, sv.CanRepair, repair ? "REPAIR_AT_NPC" : "finish");
+        if (repair)
         {
             CircuitTrace.Hit(ctx.Guid, "maint: sold, repairing at vendor", ctx.Durability);
             sv.Phase = VendorPhase.Repair;
@@ -749,7 +818,36 @@ public sealed class MaintenancePlanner : IBotPlanner
             var cmd = new BridgeCommand("REPAIR_AT_NPC", new { npc_entry = sv.TargetNpcEntry });
             return StepResult.Send(cmd, "REPAIR_ACK", TimeSpan.FromSeconds(VendorAckDeadlineSec));
         }
+        return StockUp(ctx, sv);
+    }
+
+    // The Core buys by itself while the character stands here. Leaving with the last answer would be too soon,
+    // and a purse, a bag or a stock that does not allow it must not hold anybody.
+    private StepResult StockUp(BotContext ctx, ServiceScratch sv)
+    {
+        if (!ctx.NormalRules || !_zoneData.Sells(sv.TargetNpcEntry, ctx)) return FinishVendor(ctx);   // cb:fold nothing to buy here is the ordinary end of the errand
+        CircuitTrace.Hit(ctx.Guid, "maint: staying at the counter for supplies", ctx.SupplyNeed);
+        sv.Phase = VendorPhase.Supply;
+        sv.SupplySinceUtc = DateTime.UtcNow;
+        ctx.SetStep("vendor_supply");
+        return StepResult.Wait();
+    }
+
+    private StepResult SupplyStep(BotContext ctx, ServiceScratch sv)
+    {
+        bool open = _zoneData.Sells(sv.TargetNpcEntry, ctx);
+        if (open && (DateTime.UtcNow - sv.SupplySinceUtc).TotalSeconds < SupplyStandSec) return StepResult.Wait();   // cb:fold the phase probe in VendorStep counts these ticks
+        CircuitTrace.Hit(ctx.Guid, open ? "maint: supplies not bought in time, moving on" : "maint: supplies bought", ctx.SupplyNeed);
+        ctx.NextSupplyTripUtc = DateTime.UtcNow + SupplyTripEvery;
         return FinishVendor(ctx);
+    }
+
+    // Nobody is set down beside a merchant under normal rules, so the next trip goes to another one.
+    private static void ShopBeyondReach(BotContext ctx, ServiceScratch sv)
+    {
+        if (!ctx.NormalRules || ctx.Identity is not { } id) return;   // cb:fold an older core still hops, the give-up probe carries it
+        CircuitTrace.Hit(ctx.Guid, "maint: no road to this merchant, left out for an hour", sv.TargetNpcEntry);
+        id.ShopsBeyondReach.Add((sv.TargetPos, DateTime.UtcNow.AddMinutes(ShopBeyondReachMin)));
     }
 
     // REPAIR_ACK landed (or its deadline), OR REPAIR_FAIL negated the WAIT. Distinguish the
@@ -771,7 +869,7 @@ public sealed class MaintenancePlanner : IBotPlanner
             _log.LogInformation("[VENDOR] {Name} repair failed reason={Reason} → finish (sell leg already done)",
                 ctx.Name, failure.Reason);
         }
-        return FinishVendor(ctx);
+        return StockUp(ctx, sv);
     }
 
     private StepResult MoveToVendor(ServiceScratch sv)
@@ -874,7 +972,7 @@ public sealed class MaintenancePlanner : IBotPlanner
             CircuitTrace.Hit(ctx.Guid, "maint: vendor on cooldown, no errand");
             return false;
         }
-        return ctx.Durability < DurabilityVendorThreshold || ctx.FreeSlots <= 0;
+        return ctx.RepairDueBelow(DurabilityVendorThreshold) || ctx.FreeSlots <= 0 || ctx.SupplyTripDue(DateTime.UtcNow);
     }
 
     // ── Heal-to-full: hold the just-rezzed bot IDLE until it has eaten back to ~full ──
@@ -893,6 +991,17 @@ public sealed class MaintenancePlanner : IBotPlanner
             // Fire-and-forget: SET_TASK IDLE arms no WAIT (its liveness is the heal poll,
             // not a one-shot ack). Lets autonomous C++ DrinkAndEat sit the bot to full.
             return StepResult.Fire(new BridgeCommand("SET_TASK", new { task = "IDLE" }));
+        }
+
+        // The spirit healer's weakness: a player waits for its end where nobody is. Full health means nothing with a quarter of the strength;
+        // Discadin went straight on and lost eight fights in a row, six of them against one enemy below its level (Dec 28, 2026, FAULTS 124).
+        if (ctx.WeakSec > 0)
+        {
+            CircuitTrace.Hit(ctx.Guid, "maint: too weak, waiting it out", ctx.WeakSec);
+            if (ctx.Step != "weak") ctx.SetStep("weak");   // cb:fold the name of the step only
+            m.HealSinceUtc = DateTime.UtcNow;   // the time for eating begins afterwards
+            ctx.LastProgressUtc = DateTime.UtcNow;   // waiting is what there is to do: the emergency brake sent it off after 170 seconds
+            return StepResult.Wait();
         }
 
         bool hpOk = ctx.HpPct >= RezHealTarget;

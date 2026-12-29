@@ -255,6 +255,22 @@ public class BotStatePayload
     [JsonPropertyName("durability")]
     public uint Durability { get; set; } = 100;   // min equipped-slot durability % (100 = full / no damageable gear)
 
+    // 2026-12-27, from a Core with normal rules. An older one sends none of these: 0 and null mean "as before".
+    [JsonPropertyName("normal_rules")]
+    public int NormalRules { get; set; }          // 1 = plays by the rules of a player: no revive, port or hop by command
+    [JsonPropertyName("supplyNeed")]
+    public int SupplyNeed { get; set; }           // running low on: 1 food, 2 water, 4 arrows, 8 bullets, 32 food for the pet
+    [JsonPropertyName("trainCost")]
+    public int TrainCost { get; set; } = -1;      // copper for the cheapest spell a trainer would teach right now; 0 = nothing to learn, -1 = not said
+    [JsonPropertyName("weaponWish")]
+    public int WeaponWish { get; set; }           // the better weapon within reach that the own purse can pay, 0 = none
+    [JsonPropertyName("weak")]
+    public int Weak { get; set; }                 // seconds the spirit healer's weakness still lasts (three quarters of all strength gone)
+    [JsonPropertyName("petdiet")]
+    public int PetDiet { get; set; }              // food types the hunter's companion eats, one bit each
+    [JsonPropertyName("home")]
+    public string? Home { get; set; }             // "map,x,y,ready" of the inn and the Hearthstone
+
     // [PLAYERPARTY] 1 = this bot's group contains a REAL player (C++ FindPartyBoss on the
     // 5s STATE, 2026-07-07). Sent as 0/1 (C++ %u), converted to bool on the BotState copy.
     [JsonPropertyName("pparty")]
@@ -500,6 +516,13 @@ public class BotState
     public uint QuestId { get; set; } = 0;
     public uint QuestStatus { get; set; } = 0;
     public uint Durability { get; set; } = 100;   // min equipped-slot durability % from STATE (100 = full)
+    public bool NormalRules { get; set; }
+    public int SupplyNeed { get; set; }
+    public int WeaponWish { get; set; }
+    public int Weak { get; set; }
+    public int TrainCost { get; set; } = -1;
+    public int PetDiet { get; set; }
+    public string? Home { get; set; }
     // [PLAYERPARTY] a REAL player leads this bot's group (server truth off STATE, 2026-07-07).
     // Flows snapshot -> ctx.Sense -> the GoalSelector "player-party" Idle hold; C++ owns the
     // whole escort behaviour (PlayerParty doctrine).
@@ -1852,6 +1875,13 @@ public class BotBridgeService : BackgroundService
         bs.QuestId = state.QuestId;
         bs.QuestStatus = state.QuestStatus;
         bs.Durability = state.Durability;
+        bs.NormalRules = state.NormalRules == 1;
+        bs.SupplyNeed = state.SupplyNeed is >= 0 and <= 63 ? state.SupplyNeed & 47 : 0;
+        bs.PetDiet = state.PetDiet;
+        bs.TrainCost = state.TrainCost;
+        bs.WeaponWish = Math.Max(0, state.WeaponWish);
+        bs.Weak = Math.Max(0, state.Weak);
+        bs.Home = state.Home;
         bs.InPlayerParty = state.Pparty != 0;   // [PLAYERPARTY] pparty on STATE (2026-07-07)
         bs.Possessed = state.Possessed != 0;
         bs.Conscripted = state.Conscripted != 0;   // [CONSCRIPTED] conscripted on STATE (2026-08-24)

@@ -305,6 +305,17 @@ public class BotIdentity
     /// escalates to a PORT_HOME escape (racial start) instead of another local shuffle. Cleared by
     /// a real kill (BotContext.OnGrindProgress) and on the escape itself.
     /// </summary>
+    /// <summary>How often the emergency brake went off within 40 yards of the same place, nothing killed in between. The streak
+    /// below does not say it: it ends with every step of six yards, and Xanwolf hopped six yards to and fro (FAULTS 135).</summary>
+    internal int WedgesHere { get; set; }
+    private (Vec4 At, DateTime Utc)? _wedge;
+    internal void NoteWedge(Vec4 at, DateTime now)
+    {
+        bool same = _wedge is { } was && now - was.Utc < TimeSpan.FromMinutes(10) && was.At.Map == at.Map && was.At.Pos.Dist2D(at.Pos) < 40f;
+        WedgesHere = same ? WedgesHere + 1 : 1;
+        _wedge = (at, now);
+        WedgeStreak++;
+    }
     public int WedgeStreak { get; set; }
 
     /// <summary>
@@ -317,6 +328,8 @@ public class BotIdentity
     public int IslandStreak { get; set; }
     public float IslandStreakX { get; set; }
     public float IslandStreakY { get; set; }
+    /// <summary>When the first of these failures happened. A stone is not spent on a few seconds of them.</summary>
+    public DateTime? IslandStreakSinceUtc { get; set; }
     /// <summary>[FINDING_020] Don't re-port for this long after an island escape (lets the bot walk
     /// away from home before the next verdict; bounds the worst-case port churn).</summary>
     public DateTime? IslandEscapeCooldownUntil { get; set; }
@@ -343,6 +356,23 @@ public class BotIdentity
     /// lapses by clock. Null = no cooldown.
     /// </summary>
     public DateTime? TrainCooldownUntil { get; set; }
+    /// <summary>Trainers no road led to. The next one is asked instead.</summary>
+    internal HashSet<int> TrainersBeyondReach { get; } = new();
+    /// <summary>The trainer asked last. Whoever had nothing for a pupil with money in hand is passed over until the next level.</summary>
+    internal int LastTrainerEntry { get; set; }
+    internal DateTime LastLessonUtc { get; set; }
+    /// <summary>Copied from the last STATE: this character plays by the rules of a player.</summary>
+    /// <summary>Where we stand, for quests that several people give (set by BotContext.Sense, only under normal rules).</summary>
+    internal (int Map, float X, float Y)? At { get; set; }
+
+    internal bool NormalRules { get; set; }
+    /// <summary>Merchants no road led to, each until when. Whoever is never set down beside one goes to the next.</summary>
+    internal List<(Vec4 At, DateTime Until)> ShopsBeyondReach { get; } = new();
+    internal List<Vec4> ClosedShops(DateTime now)
+    {
+        ShopsBeyondReach.RemoveAll(s => now >= s.Until);
+        return ShopsBeyondReach.ConvertAll(s => s.At);
+    }
 
     // --- Grind relocation (aware-grind: leave a barren/grey/contested spot for a level-appropriate cell) ---
     // Durable HERE (not on GrindScratch) because the no-kills reselect bounces through Idle and
@@ -359,6 +389,8 @@ public class BotIdentity
     /// cleared by ClearGrindRelocate — a failed/aborted relocate must not re-arm at tick speed
     /// (the FINDING_009 lesson); the bot grinds in place until the cooldown lapses.</summary>
     public DateTime? GrindRelocateCooldownUntil { get; set; }
+    /// <summary>The last move to another hunting ground ended there (false: none was found, or it is still under way).</summary>
+    public bool GrindRelocateArrived { get; set; }
 
     /// <summary>
     /// After C++ explicitly reports that a filler grind has no target, the brain may world-port to
@@ -545,6 +577,31 @@ public class BotIdentity
         DeathsSinceQuestStart++;
         LastDeathLocation = (x, y, map);
         LastDeathTime = DateTime.UtcNow;
+        if (!NormalRules) return;
+        Fallen.RemoveAll(f => LastDeathTime - f.Utc > FallenFor);
+        Fallen.Add((x, y, map, LastDeathTime));
+    }
+
+    /// <summary>Where this one fell lately. A third of all deaths alone came back to the place of the last one within twenty minutes: the planner
+    /// sent them into the same camp again (Dec 28, 2026: 110 of 354; Vorthorn four times among the same centaurs; FAULTS 136).</summary>
+    internal List<(float X, float Y, int Map, DateTime Utc)> Fallen { get; } = new();
+    internal static readonly TimeSpan FallenFor = TimeSpan.FromMinutes(45);
+    internal const float FallenYards = 120f;
+    internal bool FellHere(int map, float x, float y, int times, DateTime? at = null)
+    {
+        if (Guid != -1 && (!NormalRules || IsGrouped) || Fallen.Count < times) return false;       // -1: the planner of a party, it remembers for all (FAULTS 163)
+        var now = at ?? DateTime.UtcNow;
+        return Fallen.Count(f => f.Map == map && now - f.Utc < FallenFor && (f.X - x) * (f.X - x) + (f.Y - y) * (f.Y - y) < FallenYards * FallenYards) >= times;
+    }
+
+    /// <summary>How many levels lower this one hunts: one for every death alone in the last three quarters of an hour, three at most. Ground two and
+    /// three levels above was "fitting" after every death again: Lostearth (16) died thirteen times in two hours, four of them on the way to orcs of 18 and
+    /// 19, Vorthorn (15) three times among centaurs of 17 and 18 (Dec 28, 2026, FAULTS 145).</summary>
+    internal int EasierBy(DateTime? at = null)
+    {
+        if (!NormalRules || IsGrouped) return 0;
+        var now = at ?? DateTime.UtcNow;
+        return Math.Min(3, Fallen.Count(f => now - f.Utc < FallenFor));
     }
 
     /// <summary>
@@ -648,6 +705,15 @@ public class BotIdentity
         DeathLoopStreak = 0;
         HearthDeaths.Clear();
     }
+
+    // Faction template groups. Every character belongs to the player group as well
+    // as its faction. If identity has not loaded, only allow services safe for both.
+    public static int PlayerGroupMask(int? race) => FactionForRace(race ?? 0) switch
+    {
+        "Alliance" => 1 | 2,
+        "Horde" => 1 | 4,
+        _ => 1 | 2 | 4
+    };
 
     /// <summary>
     /// Derive faction from race ID.

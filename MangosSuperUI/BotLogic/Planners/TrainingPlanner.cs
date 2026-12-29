@@ -86,7 +86,17 @@ public sealed class TrainingPlanner : IBotPlanner
             {
                 CircuitTrace.Hit(ctx.Guid, "train: approach no_path near trainer", t.ApproachFails + 1);
                 t.ApproachFails++;
-                switch (TeleportAssist.Decide(t.ApproachFails, ctx.Pos, t.TrainerPos, ctx.MapId))
+                // Nobody is carried the last yards under normal rules. No road to this one: ask the next.
+                if (id != null && ctx.NormalRules && t.ApproachFails >= TeleportAssist.AfterNoPaths)
+                {
+                    CircuitTrace.Hit(ctx.Guid, "train: no road to this trainer, asking the next", t.TrainerEntry);
+                    id.TrainersBeyondReach.Add(t.TrainerEntry);
+                    _log.LogInformation("[TRAIN] {Name} finds no road to trainer {Entry}, looks for another", ctx.Name, t.TrainerEntry);
+                    ctx.Train = null;
+                    ctx.SetStep("start");
+                    return PlanNext(ctx, snap);
+                }
+                switch (TeleportAssist.Decide(t.ApproachFails, ctx.Pos, t.TrainerPos, ctx.MapId, ctx.NormalRules))
                 {
                     case TeleportAssist.TpDecision.Teleport:
                         CircuitTrace.Hit(ctx.Guid, "train: teleport-assist hop to trainer issued");
@@ -137,7 +147,8 @@ public sealed class TrainingPlanner : IBotPlanner
             if (id == null || !_trainers.IsLoaded)
                 { CircuitTrace.Hit(ctx.Guid, "train: no identity/loader -> give up"); return GiveUp(ctx, "no-loader"); }
 
-            var trainer = _trainers.GetNearestTrainer(id.ClassId, ctx.MapId, ctx.Pos.X, ctx.Pos.Y);
+            var trainer = _trainers.GetNearestTrainer(id.ClassId, ctx.MapId, ctx.Pos.X, ctx.Pos.Y, beyondReach: id.TrainersBeyondReach, level: ctx.NormalRules ? ctx.Level : 0,
+                playerGroups: ctx.NormalRules ? BotIdentity.PlayerGroupMask(id.Race) : 0);
             if (trainer == null)
                 { CircuitTrace.Hit(ctx.Guid, "train: no trainer in range -> give up"); return GiveUp(ctx, "no-trainer-in-range"); }
 
@@ -147,6 +158,7 @@ public sealed class TrainingPlanner : IBotPlanner
                 TrainerPos = new Vec4(trainer.X, trainer.Y, trainer.Z, trainer.Map),
                 StartedUtc = DateTime.UtcNow
             };
+            id.LastTrainerEntry = trainer.NpcEntry;
             _log.LogInformation("[TRAIN] {Name} → {Trainer} (entry={Entry}) @ ({X:F0},{Y:F0}) cu={Cu}",
                 ctx.Name, trainer.NpcName, trainer.NpcEntry, trainer.X, trainer.Y, ctx.Copper);
             // fall through to issue the route below

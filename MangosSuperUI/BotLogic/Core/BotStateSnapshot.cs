@@ -34,6 +34,15 @@ public class BotStateSnapshot
     // Min equipped-slot durability % (100 = full / no damageable gear). Added to STATE
     // alongside the at_graveyard rez; drives the durability-repair errand.
     public uint Durability { get; set; } = 100;
+    public int SupplyNeed { get; set; }
+    public int TrainCost { get; set; } = -1;
+    public int WeaponWish { get; set; }
+    public int Weak { get; set; }
+    public int PetDiet { get; set; }
+    public string? Home { get; set; }
+    /// <summary>This character plays by the rules of a player (STATE normal_rules, 2026-12-27): the brain never
+    /// revives, moves or ports it. False on an older core and for raid and player-party bots.</summary>
+    public bool NormalRules { get; set; }
 
     // [HUB-ERRAND] The "do your rounds" run token (2026-07-08 §3). Stamped on BotState by the
     // BotBridgeService CHAT_RECV recognizer (boss party-chat), NOT by the STATE parse — it
@@ -128,6 +137,13 @@ public class BotStateSnapshot
             TotalSlots = bs.TotalSlots,
             Copper = bs.Copper,
             Durability = bs.Durability,
+            SupplyNeed = bs.SupplyNeed,
+            TrainCost = bs.TrainCost,
+            WeaponWish = bs.WeaponWish,
+            Weak = bs.Weak,
+            PetDiet = bs.PetDiet,
+            Home = bs.Home,
+            NormalRules = bs.NormalRules,
             InPlayerParty = bs.InPlayerParty,   // [PLAYERPARTY] pparty on STATE — needs the BotState parse in BotBridgeService
             Possessed = bs.Possessed,
             Conscripted = bs.Conscripted,       // [CONSCRIPTED] conscripted on STATE — the RTS-army stand-down

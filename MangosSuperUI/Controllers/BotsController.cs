@@ -970,6 +970,16 @@ public partial class BotsController : Controller
         });
     }
 
+    /// <summary>Send a leveling party of five to a dungeon (docs/vanilla-leveling/dungeons/DESIGN.md).</summary>
+    [HttpPost]
+    public IActionResult StartDungeon([FromBody] StartDungeonRequest req, [FromServices] MangosSuperUI.BotLogic.Data.DungeonBook book)
+    {
+        string outcome = _brain.StartDungeon(book, req.GroupId, req.Map, req.Anew);
+        return Json(new { success = outcome == "ok", status = outcome, groupId = req.GroupId, map = req.Map });
+    }
+
+    public sealed record StartDungeonRequest(int GroupId, int Map, bool Anew = false);
+
     /// <summary>Dissolve every active bot group (Manage Bot Groups → Dissolve All).</summary>
     [HttpPost]
     public async Task<IActionResult> DisbandAllGroups()

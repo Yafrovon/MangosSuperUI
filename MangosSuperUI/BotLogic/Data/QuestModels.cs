@@ -22,8 +22,17 @@ public class QuestNode
     // ── Gates ──
     public int RaceMask { get; set; }        // 0 = any race
     public int ClassMask { get; set; }       // 0 = any class
+    /// <summary>Hands out a lost thing once more while another quest runs ("Fire Sapta"). Torhoof asked for it 37 times with the thing in the bags
+    /// (Dec 28, 2026, 20:32, FAULTS 164).</summary>
+    public bool OnlyAReplacement => (SpecialFlags & 1) != 0 && PrevQuestId < 0 && Objectives.Length == 0 && ItemObjectives.Length == 0;
+    public bool TeachesSpell { get; set; }
+    /// <summary>What makes a class whole: a demon, a stance, a form. Never too easy: a warlock of 13 had no demon at all, the quest for the first one was
+    /// level 4 (Ravaris, Dec 28, 2026, FAULTS 154).</summary>
+    public bool MakesTheClass => ClassMask != 0 && (TeachesSpell || MinLevel >= 10);
     public int QuestFlags { get; set; }
     public int SpecialFlags { get; set; }
+    /// <summary>Seconds until the quest fails, 0 = no hurry.</summary>
+    public int LimitSeconds { get; set; }
 
     // ── Chain edges ──
     public int PrevQuestId { get; set; }     // >0: must complete first. <0: must NOT have completed
@@ -58,11 +67,58 @@ public class QuestNode
     // ── Resolved world data (populated by loader from DB joins) ──
     public QuestNpcLocation? Giver { get; set; }
     public QuestNpcLocation? TurnIn { get; set; }
+    /// <summary>All places where the giver and the ender stand; the loader keeps the pair that stands closest together.</summary>
+    public List<QuestNpcLocation> GiverSpawns { get; } = new();
+    /// <summary>The same quest from somebody else: "Veteran Uzzek" is given by the trainers of Bloodhoof, Razor Hill and Orgrimmar. Only the first in the
+    /// database counted, and no orc ever heard of the warriors' quest (Dec 28, 2026, FAULTS 111).</summary>
+    public List<QuestNpcLocation> OtherGivers { get; } = new();
+    private Dictionary<QuestNpcLocation, QuestNode>? _from;
+
+    /// <summary>This quest as the nearest of its givers has it. Always the same object for the same giver.</summary>
+    public QuestNode GivenNear((int Map, float X, float Y)? at)
+    {
+        if (OtherGivers.Count == 0 || at is not { } here || Giver == null) return this;
+        static double Far(QuestNpcLocation g, (int Map, float X, float Y) h) => g.Map != h.Map ? double.MaxValue : Math.Pow(g.X - h.X, 2) + Math.Pow(g.Y - h.Y, 2);
+        var best = OtherGivers.MinBy(g => Far(g, here))!;
+        if (Far(best, here) >= Far(Giver, here)) return this;
+        lock (OtherGivers)
+        {
+            _from ??= new();
+            if (_from.TryGetValue(best, out var known)) return known;
+            var node = (QuestNode)MemberwiseClone();
+            node.Giver = best;
+            return _from[best] = node;
+        }
+    }
+    public List<QuestNpcLocation> TurnInSpawns { get; } = new();
 
     // ── Helpers ──
     public bool HasKillObjectives => Objectives.Length > 0;
     public bool HasItemObjectives => ItemObjectives.Length > 0;
     public bool HasObjectives => HasKillObjectives || HasItemObjectives;
+
+    /// <summary>The server finishes this quest only when something happens (a place is reached, a thing is used, a scene is played), not when
+    /// a count is full. SpecialFlags 2; places of exploration set it on the server as well.</summary>
+    public bool NeedsEvent => (SpecialFlags & 2) != 0 || Deeds.Any(d => d.ItemId == 0);
+    /// <summary>What we know how to do for such a quest (QuestGraphLoader.LoadDeedsAsync). Empty = we do not know (escorts, scenes).</summary>
+    public List<QuestDeed> Deeds { get; } = new();
+    /// <summary>Nothing to do but talk and carry. Until Dec 28, 2026 the Core finished every quest without a count at once, also those that
+    /// ask for a mine to be explored; a character that lives by a player's rules has to do it (FAULTS 61).</summary>
+    public bool TalkOnly(bool normalRules) => !HasObjectives && !(normalRules && NeedsEvent);
+    public bool CanBeDone(bool normalRules) => !normalRules || (!NeedsEvent || Deeds.Count > 0) && !Hurries;
+    /// <summary>We gather several quests and do them in the order of the way, nobody runs for one of them. A mug of hot brew with 367 yards to go and
+    /// five minutes of time went cold in the bags of a whole party, which then walked ten minutes back for the same mug (FAULTS 106).</summary>
+    public bool Hurries => LimitSeconds is > 0 and < 1800;
+    /// <summary>Level of the strongest elite this quest cannot do without, 0 = none.</summary>
+    public int EliteLevel => Math.Max(Objectives.Select(o => o.EliteLevel).DefaultIfEmpty(0).Max(),
+        ItemObjectives.Select(i => i.BestDropSource is { Elite: true } s ? s.LevelMax : 0).DefaultIfEmpty(0).Max());
+    /// <summary>One alone is no match for an elite until six levels above it (Weigh in SuiNormalWalk.inl). Vagash (elite, 11) beat a warrior and a
+    /// mage of 11 and 12 eleven times out of eleven, and a rogue of 14 twice, with half his health left (Dec 28, 2026; FAULTS 116, 133).</summary>
+    public bool TooMuchAlone(int level, bool alone, bool normalRules) => normalRules && alone && EliteLevel > 0 && level < EliteLevel + 6;
+    /// <summary>What the giver hands out is carried, not looted: no creature drops it, and 678 deliveries were never taken (FAULTS 60).</summary>
+    public static bool HandedOut(int itemId, int count, int srcItemId, int srcCount)
+        => itemId > 0 && itemId == srcItemId && count <= Math.Max(1, srcCount);
+
     public bool HasCastObjectives => Objectives.Any(o => o.IsCastObjective);
     public bool IsAvailableToRace(int raceBit) => RaceMask == 0 || (RaceMask & raceBit) != 0;
     public bool IsAvailableToClass(int classBit) => ClassMask == 0 || (ClassMask & classBit) != 0;
@@ -153,6 +209,8 @@ public class QuestObjective
     /// become the eternal active pick (the 2026-07-04 group-A immortal-WAIT trigger).
     /// </summary>
     public bool TargetFriendly { get; set; }
+    /// <summary>Its level if the target is an elite, otherwise 0.</summary>
+    public int EliteLevel { get; set; }
 
     public bool IsCreature => CreatureOrGOId > 0;
     public bool IsGameObject => CreatureOrGOId < 0;
@@ -167,6 +225,22 @@ public class QuestObjective
 
     /// <summary>A plain kill objective: a creature target with no required spell.</summary>
     public bool IsKillObjective => CreatureOrGOId > 0 && RequiredSpellId == 0;
+}
+
+/// <summary>
+/// One thing to do for a quest besides killing and fetching: walk to a place (ItemId 0), or use what the giver handed out on a creature.
+/// Built from the world's own tables, never from a list of quests.
+/// </summary>
+public sealed class QuestDeed
+{
+    public int ItemId { get; init; }
+    public int CreatureEntry { get; init; }
+    /// <summary>An object to be opened at that place, 0 = none (chests, crates, piles of books; FAULTS 154).</summary>
+    public int ObjectEntry { get; init; }
+    /// <summary>The thing calls that creature at this place, and then it has to be beaten ("The Binding", FAULTS 156).</summary>
+    public bool Calls { get; init; }
+    public int Map { get; init; }
+    public List<(float X, float Y, float Z)> Places { get; init; } = new();
 }
 
 /// <summary>
@@ -188,7 +262,7 @@ public class QuestItemReq
     /// <summary>Best creature to grind for this item (highest drop chance with spawns).</summary>
     public ItemDropSource? BestDropSource => DropSources
         .Where(d => d.SpawnCount > 0)
-        .OrderByDescending(d => Math.Abs(d.DropChance))
+        .OrderByDescending(d => Math.Abs(d.DropChance) * (d.Elite ? 0.3f : 1f))
         .ThenByDescending(d => d.SpawnCount)
         .FirstOrDefault();
 
@@ -206,6 +280,9 @@ public class QuestItemReq
     /// is deliberately item-drop-only.
     /// </summary>
     public List<int> AltDropEntries { get; set; } = new();
+
+    /// <summary>No creature carries it, but it lies in something that can be opened.</summary>
+    public bool OnlyInObjects => BestDropSource == null && GoSources.Any(g => g.SpawnCount > 0);
 
     /// <summary>Best game object to interact with for this item (most spawns).</summary>
     public GameObjectDropSource? BestGoSource => GoSources
@@ -243,6 +320,12 @@ public class ItemDropSource
     public string? CreatureName { get; set; }
     public float DropChance { get; set; }    // ChanceOrQuestChance (negative = quest-only drop)
     public int SpawnCount { get; set; }
+    public int LevelMax { get; set; }
+    public bool Elite { get; set; }
+
+    /// <summary>Drop chance, less for one far above the quest: the quest for boar meat (level 6) sent everybody to the level 11
+    /// boars, which give a little more of it than those of level 5 beside them (Dec 28, 2026).</summary>
+    internal float Worth(int questLevel) => Math.Abs(DropChance) * (questLevel > 0 && LevelMax > questLevel + 2 ? 0.4f : 1f) * (Elite ? 0.3f : 1f);
 
     // Grind center resolved from creature spawn positions
     public float GrindX { get; set; }

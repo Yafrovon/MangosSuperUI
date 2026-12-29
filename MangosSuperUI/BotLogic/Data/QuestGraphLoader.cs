@@ -93,7 +93,7 @@ public class QuestGraphLoader
     /// reverse NextQuestId edges), ExclusiveGroup, race/class masks, and MinLevel.
     /// </summary>
     public List<QuestNode> GetAvailableQuests(int raceBit, int classBit, int level,
-        HashSet<int> completedQuestIds, HashSet<int>? activeQuestIds = null)
+        HashSet<int> completedQuestIds, HashSet<int>? activeQuestIds = null, (int Map, float X, float Y)? at = null)
     {
         var results = new List<QuestNode>();
         var active = activeQuestIds ?? new HashSet<int>();
@@ -122,11 +122,16 @@ public class QuestGraphLoader
             // The list is built from PrevQuestId (direct) + reverse NextQuestId edges.
             // Logic: if there are any positive entries (must be rewarded), at least
             // one of them must be in completedQuestIds. Negative entries mean "must
-            // be active/in-progress" — we skip that check here since C++ will catch it.
+            // be active/in-progress"; one of either kind is enough.
             if (quest.PrevQuests.Count > 0)
             {
                 var positivePrereqs = quest.PrevQuests.Where(pq => pq > 0).ToList();
-                if (positivePrereqs.Count > 0)
+                // A negative entry: that quest must be in the log right now. The server refuses otherwise, and a party asked
+                // twenty times (1463 "Earth Sapta", the spare drink for 1517; Dec 27, 2026).
+                bool activeOne = activeQuestIds == null || quest.PrevQuests.Any(pq => pq < 0 && active.Contains(-pq));
+                if (positivePrereqs.Count == 0 && !activeOne)
+                    continue;
+                if (positivePrereqs.Count > 0 && !quest.PrevQuests.Any(pq => pq < 0 && active.Contains(-pq)))
                 {
                     // VMaNGOS SatisfyQuestPreviousQuest: a positive prereq satisfies the gate when it is
                     // REWARDED -- but if that prereq belongs to a NEGATIVE ExclusiveGroup ("do all"), every
@@ -156,20 +161,22 @@ public class QuestGraphLoader
                     if (!satisfied)
                         continue;
                 }
-                // Negative entries (must be active) — we don't have the active quest
-                // set here, so let C++ CanTakeQuest handle those cases.
             }
 
-            // PrevChain check — mirrors VMaNGOS Player::SatisfyQuestPrevChain (Player.cpp
-            // 13741-13760). SEPARATE from the PrevQuests gate above and STRICT AND: every quest in
-            // PrevChainQuests (built from NextQuestInChain reverse edges) must be REWARDED before this
-            // quest unlocks. Unlike PrevQuests' one-from-all, a single rewarded predecessor is NOT
-            // enough — the whole prev-chain must be done, exactly as the server enforces. This is the
-            // gate that keeps 5624 "Garments of the Light" hidden until 5623 "In Favor of the Light"
-            // is turned in, instead of the god bot stamping an accept the server refuses forever.
-            if (quest.PrevChainQuests.Count > 0
-                && !quest.PrevChainQuests.All(completedQuestIds.Contains))
-                continue;
+            // Chain predecessors (NextQuestInChain). The server (Player::SatisfyQuestPrevChain) refuses only while one of them is
+            // in the log. Until Dec 28, 2026 every one of them had to be rewarded here, also those this character can never get:
+            // "Cutting Teeth" has two, one of them given by nobody, "Burning Blade Medallion" one for warlocks and one for the
+            // rest; sixty quests could not be taken by anybody, all of the hunters' taming and the druids' bear form among them.
+            // In the natural order all the same: one of them first, if any is still to be had. A mere referral ("go and see the trainer
+            // in Kharanos") is no such step: who stands before that trainer needs no letter. And once the next quest is taken or done
+            // the server gives no referral to it any more (Player::SatisfyQuestNextChain).
+            if (quest.NextQuestInChain > 0 && (active.Contains(quest.NextQuestInChain) || completedQuestIds.Contains(quest.NextQuestInChain))) continue;
+            if (quest.PrevChainQuests.Count > 0)
+            {
+                if (quest.PrevChainQuests.Any(active.Contains)) continue;
+                if (!quest.PrevChainQuests.Any(completedQuestIds.Contains) &&
+                    quest.PrevChainQuests.Any(before => StillToBeHad(before, raceBit, classBit, level))) continue;
+            }
 
             // ExclusiveGroup check — sign determines behavior:
             //   Positive: "pick one" — only one quest from this group can be active/completed.
@@ -204,11 +211,15 @@ public class QuestGraphLoader
                 quest.Title.StartsWith("<TEST>"))
                 continue;
 
-            results.Add(quest);
+            results.Add(quest.GivenNear(at));
         }
 
         return results;
     }
+
+    private bool StillToBeHad(int questId, int raceBit, int classBit, int level) =>
+        _quests.TryGetValue(questId, out var q) && q.Giver != null && q.IsAvailableToRace(raceBit) && q.IsAvailableToClass(classBit) &&
+        (q.HasObjectives || q.NeedsEvent) && !Planners.QuestPlanner.IsQuestGreyForLevel(this, questId, level);
 
     // ── Startup Load ──────────────────────────────────────────────────────
 
@@ -259,6 +270,10 @@ public class QuestGraphLoader
 
             // Step 7: Load item names
             await LoadItemNamesAsync(conn, quests);
+
+            // Step 7b: places to reach and things to use (after the givers: a place on their map comes first)
+            await LoadDeedsAsync(conn, quests);
+            await LoadHandedToolsAsync(conn, quests);
 
             // Step 8: Build PrevQuests lists (mirrors VMaNGOS ObjectMgr prevQuests)
             // Two sources: (a) PrevQuestId on this quest, (b) reverse NextQuestId edges
@@ -354,6 +369,9 @@ public class QuestGraphLoader
         }
     }
 
+    /// <summary>Elite, rare elite, boss. A rare one (4) is an ordinary creature with a name.</summary>
+    internal static bool IsElite(int rank) => rank is 1 or 2 or 3;
+
     private async Task FlagFriendlyKillTargetsAsync(System.Data.IDbConnection conn, Dictionary<int, QuestNode> quests)
     {
         const int PlayerBit = 1, AllianceBit = 2, HordeBit = 4;
@@ -369,6 +387,11 @@ public class QuestGraphLoader
                 .Distinct()
                 .ToList();
             if (creatureEntries.Count == 0) return;
+
+            var elites = (await conn.QueryAsync<dynamic>("SELECT entry, level_max, `rank` AS creature_rank FROM creature_template WHERE patch = 0 AND entry IN @Entries",
+                new { Entries = creatureEntries })).Where(r => IsElite(Convert.ToInt32(r.creature_rank))).ToDictionary(r => (int)Convert.ToInt32(r.entry), r => (int)Convert.ToInt32(r.level_max));
+            foreach (var o in quests.Values.SelectMany(q => q.Objectives))
+                if (o.IsKillObjective && elites.TryGetValue(o.CreatureEntry, out var level)) o.EliteLevel = level;
 
             // ORDER BY ft.build so the dictionary's last-write-wins keeps the HIGHEST build's masks
             // (faction_template rows are patch-versioned, mirroring the ct.patch convention).
@@ -431,7 +454,7 @@ public class QuestGraphLoader
         var rows = await conn.QueryAsync<dynamic>(@"
             SELECT
                 entry, Title, QuestLevel, MinLevel, ZoneOrSort,
-                RequiredRaces, RequiredClasses, QuestFlags, SpecialFlags,
+                RequiredRaces, RequiredClasses, QuestFlags, SpecialFlags, LimitTime,
                 PrevQuestId, NextQuestId, NextQuestInChain, ExclusiveGroup, BreadcrumbForQuestId,
                 ReqCreatureOrGOId1, ReqCreatureOrGOCount1,
                 ReqCreatureOrGOId2, ReqCreatureOrGOCount2,
@@ -441,10 +464,10 @@ public class QuestGraphLoader
                 ReqItemId2, ReqItemCount2,
                 ReqItemId3, ReqItemCount3,
                 ReqItemId4, ReqItemCount4,
-                SrcItemId, RewXP, RewOrReqMoney,
+                SrcItemId, SrcItemCount, RewXP, RewOrReqMoney,
                 RewChoiceItemId1, RewChoiceItemId2, RewChoiceItemId3,
                 RewChoiceItemId4, RewChoiceItemId5, RewChoiceItemId6,
-                RewItemId1, RewItemId2, RewItemId3, RewItemId4
+                RewItemId1, RewItemId2, RewItemId3, RewItemId4, RewSpell, RewSpellCast
             FROM quest_template
             WHERE patch = 0");
 
@@ -464,6 +487,7 @@ public class QuestGraphLoader
                 ClassMask = (int)r.RequiredClasses,
                 QuestFlags = (int)r.QuestFlags,
                 SpecialFlags = (int)r.SpecialFlags,
+                LimitSeconds = (int)r.LimitTime,
                 PrevQuestId = (int)r.PrevQuestId,
                 NextQuestId = (int)r.NextQuestId,
                 NextQuestInChain = (int)r.NextQuestInChain,
@@ -481,7 +505,8 @@ public class QuestGraphLoader
                 RewItemId1 = (int)r.RewItemId1,
                 RewItemId2 = (int)r.RewItemId2,
                 RewItemId3 = (int)r.RewItemId3,
-                RewItemId4 = (int)r.RewItemId4
+                RewItemId4 = (int)r.RewItemId4,
+                TeachesSpell = (int)r.RewSpell > 0 || (int)r.RewSpellCast > 0
             };
 
             // Build kill/interact objectives (slots 1-4)
@@ -498,7 +523,8 @@ public class QuestGraphLoader
             AddItemReq(items, 2, (int)r.ReqItemId2, (int)r.ReqItemCount2);
             AddItemReq(items, 3, (int)r.ReqItemId3, (int)r.ReqItemCount3);
             AddItemReq(items, 4, (int)r.ReqItemId4, (int)r.ReqItemCount4);
-            node.ItemObjectives = items.ToArray();
+            int srcCount = (int)r.SrcItemCount;
+            node.ItemObjectives = items.Where(i => !QuestNode.HandedOut(i.ItemId, i.Count, node.SrcItemId, srcCount)).ToArray();
 
             quests[id] = node;
         }
@@ -519,6 +545,102 @@ public class QuestGraphLoader
             list.Add(new QuestItemReq { Slot = slot, ItemId = itemId, Count = count });
     }
 
+    // Places to explore (the area triggers a client reports) and things handed out to be used on a creature. Whom a thing is meant for
+    // stands in spell_script_target; the hunters' rods carry it in the name of their spell ("Tame Large Crag Boar").
+    private async Task LoadDeedsAsync(System.Data.IDbConnection conn, Dictionary<int, QuestNode> quests)
+    {
+        try
+        {
+            int places = 0, uses = 0;
+            var triggers = await conn.QueryAsync<(int Quest, int Map, float X, float Y, float Z)>(@"
+                SELECT DISTINCT a.quest, t.map_id, t.x, t.y, t.z
+                FROM areatrigger_involvedrelation a JOIN areatrigger_template t ON t.id = a.id");
+            foreach (var g in triggers.GroupBy(t => (t.Quest, t.Map)))
+                if (quests.TryGetValue(g.Key.Quest, out var node))
+                {
+                    node.Deeds.Add(new QuestDeed { Map = g.Key.Map, Places = g.Select(t => (t.X, t.Y, t.Z)).Distinct().ToList() });
+                    places++;
+                }
+
+            var tools = (await conn.QueryAsync<(int Quest, int Item, int Spell, string Name)>(@"
+                SELECT q.entry, q.SrcItemId, i.spellid_1, MAX(s.name)
+                FROM quest_template q JOIN item_template i ON i.entry = q.SrcItemId JOIN spell_template s ON s.entry = i.spellid_1
+                WHERE q.SpecialFlags & 2 AND q.SrcItemId > 0 AND i.spellid_1 > 0 AND i.spelltrigger_1 = 0
+                GROUP BY q.entry, q.SrcItemId, i.spellid_1")).ToList();
+            if (tools.Count > 0)
+            {
+                var targets = (await conn.QueryAsync<(int Spell, int Entry)>(
+                    "SELECT entry, targetEntry FROM spell_script_target WHERE type = 1 AND entry IN @Spells",
+                    new { Spells = tools.Select(t => t.Spell).Distinct() })).ToLookup(t => t.Spell, t => t.Entry);
+                var names = (await conn.QueryAsync<(string Name, int Entry)>(
+                    "SELECT DISTINCT name, entry FROM creature_template WHERE name IN @Names",
+                    new { Names = tools.Select(t => TamedName(t.Name) ?? "-").Distinct() })).ToLookup(t => t.Name, t => t.Entry, StringComparer.OrdinalIgnoreCase);
+                var wanted = tools.SelectMany(t => (targets.Contains(t.Spell) ? targets[t.Spell] : names[TamedName(t.Name) ?? "-"])
+                    .Distinct().Select(e => (t.Quest, t.Item, Entry: e))).ToList();
+                var spawns = (await conn.QueryAsync<(int Entry, int Map, float X, float Y, float Z)>(
+                    "SELECT DISTINCT id, map, position_x, position_y, position_z FROM creature WHERE id IN @Ids",
+                    new { Ids = wanted.Select(w => w.Entry).DefaultIfEmpty(0).Distinct() })).ToLookup(x => x.Entry);
+                foreach (var (quest, item, entry) in wanted)
+                    foreach (var g in spawns[entry].GroupBy(x => x.Map))
+                        if (quests.TryGetValue(quest, out var node))
+                        {
+                            node.Deeds.Add(new QuestDeed { ItemId = item, CreatureEntry = entry, Map = g.Key, Places = g.Select(x => (x.X, x.Y, x.Z)).ToList() });
+                            uses++;
+                        }
+            }
+            // Things that send for somebody: the spell of the thing works beside one kind of object only (a summoning circle), and whom the quest wants beaten
+            // stands nowhere in the world.
+            var calls = await conn.QueryAsync<(int Quest, int Item, int Creature, int Map, float X, float Y, float Z)>(@"
+                SELECT DISTINCT q.entry, q.SrcItemId, q.ReqCreatureOrGOId1, o.map, o.position_x, o.position_y, o.position_z
+                FROM quest_template q JOIN item_template i ON i.entry = q.SrcItemId JOIN spell_template s ON s.entry = i.spellid_1
+                JOIN gameobject_template g ON g.type = 8 AND g.data0 = s.requiresSpellFocus JOIN gameobject o ON o.id = g.entry
+                WHERE q.patch = 0 AND q.ReqCreatureOrGOId1 > 0 AND s.requiresSpellFocus > 0 AND s.effect1 = 61
+                  AND NOT EXISTS (SELECT 1 FROM creature c WHERE c.id = q.ReqCreatureOrGOId1)");
+            foreach (var g in calls.GroupBy(c => (c.Quest, c.Item, c.Creature, c.Map)))
+                if (quests.TryGetValue(g.Key.Quest, out var node))
+                {
+                    node.Deeds.Add(new QuestDeed { ItemId = g.Key.Item, CreatureEntry = g.Key.Creature, Calls = true, Map = g.Key.Map, Places = g.Select(c => (c.X, c.Y, c.Z)).ToList() });
+                    uses++;
+                }
+            _logger.LogInformation("QuestGraphLoader: {Places} places to reach, {Uses} things to use; {Unknown} event quests nobody knows how to do",
+                places, uses, quests.Values.Count(q => q.NeedsEvent && q.Deeds.Count == 0));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("QuestGraphLoader: deeds not loaded ({Msg}); event quests stay untouched", ex.Message);
+        }
+    }
+
+    // A thing handed out with the quest, whose use takes one creature as its target, belongs on the creature the quest names. The quest
+    // itself does not say so ("Lazy Peons": five sleepers and a club; a party and three on their own stood there killing nobody).
+    private async Task LoadHandedToolsAsync(System.Data.IDbConnection conn, Dictionary<int, QuestNode> quests)
+    {
+        try
+        {
+            var tools = await conn.QueryAsync<(int Quest, int Spell)>(@"
+                SELECT DISTINCT q.entry, i.spellid_1
+                FROM quest_template q JOIN item_template i ON i.entry = q.SrcItemId JOIN spell_template s ON s.entry = i.spellid_1
+                WHERE i.spellid_1 > 0 AND i.spelltrigger_1 = 0 AND s.effectImplicitTargetA1 IN (6, 21, 25)
+                  AND q.ReqCreatureOrGOId1 > 0 AND q.ReqCreatureOrGOId2 = 0 AND q.ReqSpellCast1 = 0");
+            int found = tools.Count(t => quests.TryGetValue(t.Quest, out var node) && UseOnWhomTheQuestNames(node, t.Spell));
+            _logger.LogInformation("QuestGraphLoader: {Found} quests whose thing is meant for the creature they name", found);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("QuestGraphLoader: handed-out tools not loaded ({Msg})", ex.Message);
+        }
+    }
+
+    internal static bool UseOnWhomTheQuestNames(QuestNode node, int spell)
+    {
+        if (node.Objectives.FirstOrDefault(o => o.IsKillObjective) is not { } whom) return false;   // cb:fold loader, no bot context
+        whom.RequiredSpellId = spell;
+        return true;
+    }
+
+    internal static string? TamedName(string? spell)
+        => spell != null && spell.StartsWith("Tame ", StringComparison.OrdinalIgnoreCase) && spell.Length > 5 ? spell[5..] : null;
+
     // ── Query 2: Quest Givers ─────────────────────────────────────────────
 
     private async Task LoadQuestGiversAsync(System.Data.IDbConnection conn, Dictionary<int, QuestNode> quests)
@@ -531,15 +653,15 @@ public class QuestGraphLoader
             FROM creature_questrelation cqr
             JOIN creature_template ct ON ct.entry = cqr.id AND ct.patch = 0
             JOIN creature c ON c.id = cqr.id
-            GROUP BY cqr.quest, cqr.id");
+            ORDER BY cqr.quest, cqr.id, c.guid");
 
         int resolved = 0;
         foreach (var r in rows)
         {
             int questId = (int)r.quest;
-            if (quests.TryGetValue(questId, out var quest) && quest.Giver == null)
+            if (quests.TryGetValue(questId, out var quest))
             {
-                quest.Giver = new QuestNpcLocation
+                var spawn = new QuestNpcLocation
                 {
                     NpcEntry = (int)r.npc_entry,
                     Name = (string)(r.name ?? ""),
@@ -548,6 +670,14 @@ public class QuestGraphLoader
                     Z = (float)r.position_z,
                     Map = (int)r.map
                 };
+                if (quest.Giver != null && quest.Giver.NpcEntry != spawn.NpcEntry)
+                {
+                    quest.OtherGivers.Add(spawn);
+                    continue;
+                }
+                quest.GiverSpawns.Add(spawn);
+                if (quest.Giver != null) continue;
+                quest.Giver = spawn;
                 resolved++;
             }
         }
@@ -567,15 +697,15 @@ public class QuestGraphLoader
             FROM creature_involvedrelation cir
             JOIN creature_template ct ON ct.entry = cir.id AND ct.patch = 0
             JOIN creature c ON c.id = cir.id
-            GROUP BY cir.quest, cir.id");
+            ORDER BY cir.quest, cir.id, c.guid");
 
         int resolved = 0;
         foreach (var r in rows)
         {
             int questId = (int)r.quest;
-            if (quests.TryGetValue(questId, out var quest) && quest.TurnIn == null)
+            if (quests.TryGetValue(questId, out var quest) && (quest.TurnIn == null || quest.TurnIn.NpcEntry == (int)r.npc_entry))
             {
-                quest.TurnIn = new QuestNpcLocation
+                var spawn = new QuestNpcLocation
                 {
                     NpcEntry = (int)r.npc_entry,
                     Name = (string)(r.name ?? ""),
@@ -584,11 +714,35 @@ public class QuestGraphLoader
                     Z = (float)r.position_z,
                     Map = (int)r.map
                 };
+                quest.TurnInSpawns.Add(spawn);
+                if (quest.TurnIn != null) continue;
+                quest.TurnIn = spawn;
                 resolved++;
             }
         }
+        foreach (var quest in quests.Values) PairSpawns(quest);
 
         _logger.LogInformation("QuestGraphLoader: resolved {Count} quest turn-ins", resolved);
+    }
+
+    /// <summary>
+    /// Dec 27, 2026: a giver or ender can stand in several places (the shaman's earth spirit stands in Durotar and in Mulgore).
+    /// The database's first row sent an orc of level 4 across the Barrens. The two that belong together stand closest together.
+    /// </summary>
+    internal static void PairSpawns(QuestNode quest)
+    {
+        if (quest.GiverSpawns.Count == 0 || quest.TurnInSpawns.Count == 0 || quest.GiverSpawns.Count + quest.TurnInSpawns.Count == 2) return;
+        double best = double.MaxValue;
+        foreach (var g in quest.GiverSpawns)
+            foreach (var e in quest.TurnInSpawns)
+            {
+                if (g.Map != e.Map) continue;
+                double d = Math.Pow(g.X - e.X, 2) + Math.Pow(g.Y - e.Y, 2);
+                if (d >= best) continue;
+                best = d;
+                quest.Giver = g;
+                quest.TurnIn = e;
+            }
     }
 
     // ── Query 4: Load ALL creature spawn positions (raw, not aggregated) ──
@@ -893,7 +1047,8 @@ public class QuestGraphLoader
                 clt.item AS item_id,
                 clt.entry AS creature_entry,
                 ct.name AS creature_name,
-                clt.ChanceOrQuestChance AS drop_chance
+                clt.ChanceOrQuestChance AS drop_chance,
+                ct.level_max AS level_max, ct.rank AS creature_rank
             FROM creature_loot_template clt
             JOIN creature_template ct ON ct.entry = clt.entry AND ct.patch = 0
             WHERE clt.item IN @ItemIds",
@@ -918,7 +1073,9 @@ public class QuestGraphLoader
             {
                 CreatureEntry = creatureEntry,
                 CreatureName = (string)(r.creature_name ?? ""),
-                DropChance = (float)r.drop_chance
+                DropChance = (float)r.drop_chance,
+                LevelMax = (int)r.level_max,
+                Elite = IsElite(Convert.ToInt32(r.creature_rank))
             });
 
             dropCreatureEntries.Add(creatureEntry);
@@ -994,7 +1151,7 @@ public class QuestGraphLoader
                 // L4 Troll Cave instead. Each objective now owns its copies, so BestDropSource is the
                 // creature THIS quest resolved, near THIS quest's giver.
                 var sources = sharedSources
-                    .Select(s => new ItemDropSource { CreatureEntry = s.CreatureEntry, CreatureName = s.CreatureName, DropChance = s.DropChance })
+                    .Select(s => new ItemDropSource { CreatureEntry = s.CreatureEntry, CreatureName = s.CreatureName, DropChance = s.DropChance, LevelMax = s.LevelMax, Elite = s.Elite })
                     .ToList();
                 itemObj.DropSources = sources;
                 resolved++;
@@ -1045,7 +1202,7 @@ public class QuestGraphLoader
                 int bestClusterMap = refMap;
                 float bestSameMapDist = float.MaxValue;   // nearest-spawn->giver distance of the best SAME-MAP candidate so far
 
-                foreach (var ds in sources.OrderByDescending(s => Math.Abs(s.DropChance)))
+                foreach (var ds in sources.OrderByDescending(s => s.Worth(quest.QuestLevel)))
                 {
                     if (!dropCreatureSpawns.TryGetValue(ds.CreatureEntry, out var spawns) || spawns.Count == 0)
                         continue;
@@ -1135,14 +1292,17 @@ public class QuestGraphLoader
                     // clearly wins the chance ranking — the common case is unaffected.
                     if (bestClusterMap == refMap)
                     {
-                        const float DropChanceTieEpsilon = 0.01f;
+                        // Dec 28, 2026: not only exact ties. Three kinds of crag boar carry the same meat at 44.8, 45.1 and 45.2 per
+                        // cent, and everybody walked past two of them to the third. Whatever gives nearly as much counts, if it is
+                        // near and no stronger than the quest expects.
+                        const float NearlyAsGood = 0.75f;
                         var alts = new List<int>();
-                        foreach (var ds in sources)
+                        foreach (var ds in sources.OrderByDescending(s => s.Worth(quest.QuestLevel)))
                         {
                             if (ds.CreatureEntry == bestSource.CreatureEntry) continue;
-                            if (Math.Abs(Math.Abs(ds.DropChance) - Math.Abs(bestSource.DropChance)) > DropChanceTieEpsilon) continue;
+                            if (ds.Worth(quest.QuestLevel) < bestSource.Worth(quest.QuestLevel) * NearlyAsGood) break;
                             if (!dropCreatureSpawns.TryGetValue(ds.CreatureEntry, out var altSpawns)) continue;
-                            if (!altSpawns.Any(s => s.Map == refMap)) continue;
+                            if (!altSpawns.Any(s => s.Map == refMap && Distance2D(s.X, s.Y, refX, refY) <= NearDropSourceYards)) continue;
                             alts.Add(ds.CreatureEntry);
                             if (alts.Count >= 3) break;
                         }
@@ -1193,11 +1353,12 @@ public class QuestGraphLoader
             FROM gameobject_loot_template golt
             JOIN gameobject_template gt ON gt.data1 = golt.entry AND gt.type = 3
             JOIN gameobject g ON g.id = gt.entry
-            WHERE golt.item IN @ItemIds",
+            WHERE golt.item IN @ItemIds AND (ABS(golt.ChanceOrQuestChance) >= 10 OR golt.ChanceOrQuestChance = 0)",
             new { ItemIds = itemsWithNoCreatureDrop });
 
         // Group by (itemId, goEntry) → aggregate spawn positions
-        var goSourceMap = new Dictionary<int, Dictionary<int, GameObjectDropSource>>();
+        // One source for each map an object stands on: until Dec 28, 2026 all of them were taken for the giver's map.
+        var goSourceMap = new Dictionary<int, Dictionary<(int Entry, int Map), GameObjectDropSource>>();
 
         foreach (var r in rows)
         {
@@ -1206,18 +1367,20 @@ public class QuestGraphLoader
 
             if (!goSourceMap.TryGetValue(itemId, out var goDict))
             {
-                goDict = new Dictionary<int, GameObjectDropSource>();
+                goDict = new Dictionary<(int Entry, int Map), GameObjectDropSource>();
                 goSourceMap[itemId] = goDict;
             }
 
-            if (!goDict.TryGetValue(goEntry, out var source))
+            var where = (goEntry, (int)r.map);
+            if (!goDict.TryGetValue(where, out var source))
             {
                 source = new GameObjectDropSource
                 {
                     GoEntry = goEntry,
-                    GoName = (string)(r.go_name ?? "")
+                    GoName = (string)(r.go_name ?? ""),
+                    Map = where.Item2
                 };
-                goDict[goEntry] = source;
+                goDict[where] = source;
             }
 
             source.SpawnPositions.Add(((float)r.position_x, (float)r.position_y, (float)r.position_z));
@@ -1261,7 +1424,6 @@ public class QuestGraphLoader
                     source.X = avgX;
                     source.Y = avgY;
                     source.Z = avgZ;
-                    source.Map = refMap; // GO spawns are on same map as quest giver for starter zones
                     source.Radius = radius;
 
                     itemObj.GoSources.Add(source);
@@ -1353,8 +1515,7 @@ public class QuestGraphLoader
             // Source 3: NextQuestInChain → target quest's PREV-CHAIN list (VMaNGOS ObjectMgr.cpp
             // lines 5913-5923: `qNextItr->second->prevChainQuests.push_back(qinfo->GetQuestId())`).
             // This is a SEPARATE list from PrevQuests, gated SEPARATELY in GetAvailableQuests to
-            // mirror Player::SatisfyQuestPrevChain (Player.cpp 13741-13760), which requires EVERY
-            // prev-chain entry REWARDED (strict AND) — not the one-from-all OR of PrevQuests. The
+            // mirror Player::SatisfyQuestPrevChain, which refuses while one of them is in the log. The
             // 5623→5624 priest chain links ONLY here (PrevQuestId=0, NextQuestId=0), so without this
             // 5624 had an empty prereq set and was offered before 5623 was rewarded → the server
             // refused requirements_not_met → the union accept gate livelocked the group (2026-07-03).

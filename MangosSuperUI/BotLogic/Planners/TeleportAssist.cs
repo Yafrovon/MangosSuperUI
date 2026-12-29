@@ -59,11 +59,15 @@ public static class TeleportAssist
 
     /// <summary>Given the running no_path count for THIS approach leg and where the bot now stands,
     /// decide whether to retry the approach, commit the teleport, or give up (genuinely too far —
-    /// not a final-approach pocket). Pure: increments nothing, mutates nothing.</summary>
-    public static TpDecision Decide(int noPathCount, Vec3 botPos, Vec4 target, int botMap)
+    /// not a final-approach pocket). Pure: increments nothing, mutates nothing.
+    /// A character that plays by normal rules is never set down anywhere (2026-12-27): an NPC no road leads
+    /// to is given up, and the caller asks the next one.</summary>
+    public static TpDecision Decide(int noPathCount, Vec3 botPos, Vec4 target, int botMap, bool normalRules)
     {
         if (noPathCount < AfterNoPaths)
             return TpDecision.Retry;   // cb:fold pure decision, outcome probed at each caller
+        if (normalRules)
+            return TpDecision.GiveUp;   // cb:fold pure decision, outcome probed at each caller
         if (botMap == target.Map && botPos.Dist2D(target.Pos) <= ReachYards)
             return TpDecision.Teleport;   // cb:fold pure decision, outcome probed at each caller
         return TpDecision.GiveUp;   // exhausted retries but the NPC is far / cross-map — a real travel failure

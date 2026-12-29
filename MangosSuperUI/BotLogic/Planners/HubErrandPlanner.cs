@@ -459,7 +459,7 @@ public sealed class HubErrandPlanner : IBotPlanner
         {
             CircuitTrace.Hit(ctx.Guid, "errand: approach no_path near target", c.ApproachFails + 1);
             c.ApproachFails++;
-            switch (TeleportAssist.Decide(c.ApproachFails, ctx.Pos, c.Pos, ctx.MapId))
+            switch (TeleportAssist.Decide(c.ApproachFails, ctx.Pos, c.Pos, ctx.MapId, ctx.NormalRules))
             {
                 case TeleportAssist.TpDecision.Teleport:
                     CircuitTrace.Hit(ctx.Guid, "errand: teleport-assist hop to target issued");
@@ -567,11 +567,11 @@ public sealed class HubErrandPlanner : IBotPlanner
         HubTarget? vendor = null;
         {
             bool requireRepair = ctx.Durability < RepairRequiredBelowDurability;
-            var v = _zoneData.GetNearestVendor(ctx.ZoneId, ctx.MapId, ctx.Pos.X, ctx.Pos.Y, ctx.Level, requireRepair);
+            var v = _zoneData.GetNearestVendor(ctx.ZoneId, ctx.MapId, ctx.Pos.X, ctx.Pos.Y, ctx.Level, requireRepair, BotIdentity.PlayerGroupMask(ctx.Identity?.Race));
             if (v == null && requireRepair)
             {
                 CircuitTrace.Hit(ctx.Guid, "errand: no repair vendor, sell-only fallback", ctx.Durability);
-                v = _zoneData.GetNearestVendor(ctx.ZoneId, ctx.MapId, ctx.Pos.X, ctx.Pos.Y, ctx.Level, false);
+                v = _zoneData.GetNearestVendor(ctx.ZoneId, ctx.MapId, ctx.Pos.X, ctx.Pos.Y, ctx.Level, false, BotIdentity.PlayerGroupMask(ctx.Identity?.Race));
             }
             if (v != null && v.MapId == s.AnchorMap
                 && Dist2(s.AnchorX, s.AnchorY, v.X, v.Y) <= HubRadiusYards)
@@ -616,7 +616,7 @@ public sealed class HubErrandPlanner : IBotPlanner
             {
                 var node = _quests.GetQuest(kv.Key);
                 if (node == null) { CircuitTrace.Hit(ctx.Guid, "errand: held quest not in graph, skip", kv.Key); continue; }
-                bool actionable = kv.Value.Status == QuestStatusComplete || !node.HasObjectives;
+                bool actionable = kv.Value.Status == QuestStatusComplete || node.TalkOnly(ctx.NormalRules);
                 if (!actionable) { CircuitTrace.Hit(ctx.Guid, "errand: held quest not turn-in ready, skip", kv.Key); continue; }
                 var ender = node.TurnIn ?? node.Giver;
                 if (ender == null || ender.Map != s.AnchorMap) { CircuitTrace.Hit(ctx.Guid, "errand: quest ender missing or off-map, skip", kv.Key); continue; }
@@ -642,7 +642,7 @@ public sealed class HubErrandPlanner : IBotPlanner
             int classBit = QuestGraphLoader.ClassToBitmask(id.ClassId);
             var active = new HashSet<int>(ctx.QuestLog.Keys);
             var accepts = new List<HubTarget>();
-            foreach (var q in _quests.GetAvailableQuests(raceBit, classBit, id.Level, id.CompletedQuestIds, active))
+            foreach (var q in _quests.GetAvailableQuests(raceBit, classBit, id.Level, id.CompletedQuestIds, active, at: id.At))
             {
                 if (!QuestPlanner.IsPickable(q, id)) { CircuitTrace.Hit(ctx.Guid, "errand: giver quest not pickable, skip", q.QuestId); continue; }
                 var g = q.Giver!;
@@ -671,7 +671,8 @@ public sealed class HubErrandPlanner : IBotPlanner
         if (_trainers.IsLoaded && id != null)
         {
             CircuitTrace.Hit(ctx.Guid, "errand: looking for trainer in hub");
-            var tr = _trainers.GetNearestTrainer(id.ClassId, ctx.MapId, ctx.Pos.X, ctx.Pos.Y);
+            var tr = _trainers.GetNearestTrainer(id.ClassId, ctx.MapId, ctx.Pos.X, ctx.Pos.Y, level: ctx.NormalRules ? ctx.Level : 0,
+                playerGroups: ctx.NormalRules ? BotIdentity.PlayerGroupMask(id.Race) : 0);
             if (tr != null && tr.Map == s.AnchorMap
                 && Dist2(s.AnchorX, s.AnchorY, tr.X, tr.Y) <= HubRadiusYards)
             {

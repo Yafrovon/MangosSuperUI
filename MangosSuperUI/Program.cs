@@ -197,6 +197,7 @@ builder.Services.AddSingleton<SpellProgressionLoader>();
 builder.Services.AddSingleton<ZoneDataLoader>();
 builder.Services.AddSingleton<CreatureSpawnLoader>();   // Scatter Build 2: per-entry spawn footprint sampler (QuestPlanner)
 builder.Services.AddSingleton<QuestGraphLoader>();
+builder.Services.AddSingleton<DungeonBook>();
 builder.Services.AddSingleton<MangosSuperUI.Services.QuestAtlas.ReliefService>();   // Quest Atlas: compiled tabletop relief (QUEST_ATLAS.md)
 builder.Services.AddSingleton<MangosSuperUI.Services.QuestAtlas.QuestAtlasService>();
 builder.Services.AddSingleton<MangosSuperUI.Services.QuestAtlas.QuestFactsService>();
@@ -299,6 +300,13 @@ await dbInit.InitializeAsync();
 
 
 await app.Services.GetRequiredService<QuestGraphLoader>().LoadAsync();
+await app.Services.GetRequiredService<DungeonBook>().LoadAsync();
+app.Services.GetRequiredService<BotBrainService>().Dungeons = app.Services.GetRequiredService<DungeonBook>();
+var schools = app.Services.GetRequiredService<SpellProgressionLoader>();
+MangosSuperUI.BotLogic.Brain.GroupCoordinator.School = (m, from) => m.Identity is { } pupil
+    && schools.GetNearestTrainer(pupil.ClassId, from.Map, from.X, from.Y, beyondReach: pupil.TrainersBeyondReach, level: m.Level,
+        playerGroups: MangosSuperUI.BotLogic.Core.BotIdentity.PlayerGroupMask(pupil.Race)) is { } trainer
+        ? new MangosSuperUI.BotLogic.Core.Vec4(trainer.X, trainer.Y, trainer.Z, trainer.Map) : null;
 await app.Services.GetRequiredService<ZoneSafetyMap>().LoadAsync();
 // Vendor/innkeeper NPC cache — backs MaintenancePlanner.GetNearestVendor. Was registered
 // as a singleton but its LoadAsync was never invoked at boot, so _vendorsByMap stayed empty

@@ -35,7 +35,8 @@ internal enum CombatStillResetGate
     Eligible,
     ProtocolTooOld,
     WedgeStreakBelowCap,
-    CooldownActive
+    CooldownActive,
+    NormalRules
 }
 
 internal enum CombatStillPostResetGate
@@ -243,6 +244,10 @@ public sealed class BotBrain
             ctx.MarkCombatDirectiveEmitted();
         }
 
+        // 1b-0. Lost for good: the own Hearthstone. Before the quarantine, because a quarantined
+        //       member that is proven stranded must still get out.
+        if (await TryOwnStoneAsync(ctx)) { CircuitTrace.Hit(ctx.Guid, "tick: spent by own Hearthstone"); return; }
+
         // 1b. A repeated group no-path is quarantined until the coordinator
         //     changes the order. It never becomes a teleport-to-destination.
         if (await TryQuarantineUnreachableGroupLegAsync(ctx)) { CircuitTrace.Hit(ctx.Guid, "tick: spent by group-leg quarantine"); return; }
@@ -306,6 +311,15 @@ public sealed class BotBrain
                 Utc = DateTime.UtcNow
             };
             _executor.ClearPending(ctx);
+        }
+
+        if (ctx.Failure == null && ctx.WalksForAnOldOrder(DateTime.UtcNow))
+        {
+            CircuitTrace.Hit(ctx.Guid, "tick: the party wants to be elsewhere, old walk dropped");
+            _logger.LogInformation("[BRAIN] {Name} drops the walk for {Old}, the party is at {New} @({X:F0},{Y:F0})", ctx.Name, ctx.Pending!.Order.Phase,
+                ctx.GroupOrder.Phase, ctx.GroupOrder.TargetPos.X, ctx.GroupOrder.TargetPos.Y);
+            _executor.ClearPending(ctx);
+            ctx.LastGroupOrder = GroupOrder.None;
         }
 
         // 3c. Soft re-plan for an interruptible in-flight leg (a quest trek). While a
@@ -469,8 +483,9 @@ public sealed class BotBrain
             // out-of-combat only (the death path already has FINDING_008's hearth; combat ports are
             // C++-refused anyway). Clears the grind-lock state so the bot quests fresh at home, and
             // blacklists the stranded cell until it has outleveled it (~7 levels of headroom).
-            id.WedgeStreak++;
-            if (id.WedgeStreak >= StrandedWedgeCap)
+            id.NoteWedge(new Vec4(ctx.Pos.X, ctx.Pos.Y, ctx.Pos.Z, ctx.MapId), utcNow);
+            // Three times the same ledge is proof enough for one's own stone (FAULTS 135).
+            if (id.WedgeStreak >= StrandedWedgeCap || ctx.NormalRules && id.WedgesHere >= 3)
             {
                 CircuitTrace.Hit(ctx.Guid, "wedge: stranded escalation cap reached", id.WedgeStreak);
                 if (ctx.Dead)
@@ -481,12 +496,23 @@ public sealed class BotBrain
                 {
                     CircuitTrace.Hit(ctx.Guid, "wedge: stranded escape suppressed, player party owns movement");
                 }
+                else if (ctx.NormalRules && IsBotGroupOwned(ctx))
+                {
+                    // The party waits for it or fetches it, or the evidence in ShouldHearth is met.
+                    CircuitTrace.Hit(ctx.Guid, "wedge: stranded escape suppressed, party owns movement");
+                }
                 else if (ctx.InCombat)
                 {
                     // Active combat is never ported blindly. The independent
                     // physical-still timer decides whether this is a proven
                     // combat-still case and owns the correlated reset handshake.
                     CircuitTrace.Hit(ctx.Guid, "wedge: stranded escape suppressed, combat-reset gate owns recovery");
+                }
+                else if (ctx.NormalRules)
+                {
+                    // No port for a character that plays by normal rules: its own stone, or it goes on trying.
+                    CircuitTrace.Hit(ctx.Guid, "wedge: stranded under normal rules, own Hearthstone or nothing");
+                    if (await TryHearthAsync(ctx, $"has nothing left to do here (wedge streak {id.WedgeStreak})")) return true;
                 }
                 else
                 {
@@ -678,6 +704,10 @@ public sealed class BotBrain
             CombatStillResetGate gate = ClassifyCombatStillResetGate(ctx, id, DateTime.UtcNow);
             switch (gate)
             {
+                case CombatStillResetGate.NormalRules:
+                    // Nobody is taken out of a fight by command; the Core's own stalemate handling has to end it.
+                    CircuitTrace.Hit(ctx.Guid, "combat-still: reset suppressed, character plays by normal rules");
+                    return false;
                 case CombatStillResetGate.ProtocolTooOld:
                     CircuitTrace.Hit(ctx.Guid, "combat-still: reset suppressed, bridge protocol below 6", ctx.BridgeProtocol);
                     return false;
@@ -717,6 +747,15 @@ public sealed class BotBrain
         }
 
         CircuitTrace.Hit(ctx.Guid, "stuck-still: FROZEN whole window out of combat", observation.ElapsedSeconds);
+
+        if (ctx.NormalRules)
+        {
+            // Standing still for two minutes is no reason for a stone with an hour's cooldown. The wedge
+            // ladder and the isolation evidence decide when this character uses its own (2026-12-27).
+            CircuitTrace.Hit(ctx.Guid, "stuck-still: no eject under normal rules, window restarted");
+            ResetStillWindow(ctx, id, ctx.LastStateReceivedUtc);
+            return false;
+        }
 
         // Physically frozen for the whole window → eject to a level-appropriate friendly hub.
         // [ESCAPE-BANDS] lowest band containing the level, same-faction, never the pocket we're in.
@@ -860,6 +899,8 @@ public sealed class BotBrain
         BotIdentity id,
         DateTime utcNow)
     {
+        if (ctx.NormalRules)   // cb:fold pure gate classifier; caller switch probes result
+            return CombatStillResetGate.NormalRules;   // cb:fold pure gate classifier; caller switch probes result
         if (id.WedgeStreak < StrandedWedgeCap)   // cb:fold pure gate classifier; caller switch probes result
             return CombatStillResetGate.WedgeStreakBelowCap;   // cb:fold pure gate classifier; caller switch probes result
         if (ctx.BridgeProtocol < CombatStillResetProtocol)   // cb:fold pure gate classifier; caller switch probes result
@@ -1195,6 +1236,103 @@ public sealed class BotBrain
         }));
     }
 
+    internal static readonly TimeSpan HearthRetry = TimeSpan.FromMinutes(5);
+    // A Hearthstone costs an hour's cooldown and a long walk back, so the isolation
+    // must persist: a few failures a second apart (a swimmer at the surface, a
+    // momentary navmesh gap) are not yet proof.
+    internal static readonly TimeSpan HearthEvidence = TimeSpan.FromSeconds(90);
+    internal static bool ShouldHearth(BotContext ctx, DateTime now)
+        => MayHearth(ctx, now) && GroupCoordinator.Stranded(ctx, now) &&
+           ctx.Identity?.IslandStreakSinceUtc is DateTime since && now - since >= HearthEvidence;
+
+    /// <summary>Whether the own Hearthstone can be asked for at all. Only a core that sends normal_rules
+    /// knows SET_TASK HEARTH; an older one ignores it, so everybody else keeps today's port (2026-12-27).</summary>
+    internal static bool MayHearth(BotContext ctx, DateTime now)
+        => ctx.NormalRules && ctx.StoneReady != false && !ctx.Dead && (!ctx.InCombat || ctx.ShutIn(now)) && !ctx.Possessed &&
+           !ctx.Conscripted && !ctx.InPlayerParty &&
+           !(ctx.HearthRequestedUtc is DateTime asked && now - asked < HearthRetry) &&
+           !(ctx.HearthBlockedUntil is DateTime blocked && now < blocked);
+    // Ten seconds of standing still. The next order used to break it after one (2026-12-24).
+    internal static readonly TimeSpan HearthCast = TimeSpan.FromSeconds(13);
+    internal static bool CastingHomeward(BotContext ctx, DateTime now) =>
+        ctx.HoldStillUntil is DateTime until && now < until && !ctx.Dead && (!ctx.InCombat || ctx.ShutIn(now));
+
+    // Some graveyards lie on a height without a way down (2026-12-26). The Core has tried the way to the body
+    // and gone to the spirit healer; now the living one stands up there.
+    // It has to have looked for a way itself: Xanwolf walked past the graveyard, forty yards from the smith, and was sent
+    // home by what the ghost had reported (Dec 28, 2026).
+    internal static bool HearthsFromGrave(BotContext ctx, DateTime now)
+        => ctx.NoWayFromGrave is { } grave && now - grave.Utc < TimeSpan.FromMinutes(15) && ctx.NoWayUtc > grave.Utc && now - ctx.NoWayUtc < TimeSpan.FromMinutes(1) && grave.Map == ctx.MapId && ctx.Pos.Dist3D(grave.At) < 400f &&
+           MayHearth(ctx, now);
+
+    // Where everything is far too strong a player does not walk: the own stone (2026-12-27, level 4 in a river of level 18).
+    internal static bool HearthsFromDeadlyLand(BotContext ctx, DateTime now)
+        => ctx.OnlyDeadlyWaysUtc is DateTime seen && now - seen < TimeSpan.FromMinutes(2) &&
+           ctx.Inn is { } inn && (inn.Map != ctx.MapId || Math.Pow(ctx.Pos.X - inn.X, 2) + Math.Pow(ctx.Pos.Y - inn.Y, 2) > 300.0 * 300.0) && MayHearth(ctx, now);
+
+    /// <summary>What a character does by itself when it is lost. Needs a core that announces normal_rules.</summary>
+    internal async Task<bool> TryOwnStoneAsync(BotContext ctx)
+    {
+        var now = DateTime.UtcNow;
+        if (CastingHomeward(ctx, now)) { CircuitTrace.Hit(ctx.Guid, "hearth: standing still for the cast"); return true; }
+        if (HearthsFromGrave(ctx, now))
+        {
+            CircuitTrace.Hit(ctx.Guid, "hearth: no way from the graveyard");
+            ctx.NoWayFromGrave = null;
+            await CastHearthAsync(ctx, now, "found no way from the graveyard");
+            return true;
+        }
+        if (ctx.ShutIn(now) && MayHearth(ctx, now))
+        {
+            CircuitTrace.Hit(ctx.Guid, "hearth: shut in");
+            await CastHearthAsync(ctx, now, "is shut in by rock");
+            return true;
+        }
+        if (HearthsFromDeadlyLand(ctx, now))
+        {
+            CircuitTrace.Hit(ctx.Guid, "hearth: only deadly ways out");
+            ctx.OnlyDeadlyWaysUtc = null;
+            await CastHearthAsync(ctx, now, "has only deadly ways out");
+            return true;
+        }
+        if (!ShouldHearth(ctx, now)) return false;   // cb:fold nothing to do for a character that can move; each positive arm probes
+        // A stranded character uses its own Hearthstone to its own bind point, like a player would, then goes
+        // on or rejoins the party by walking. The streak stays: it is the proof that this one is stranded;
+        // moving or a non-isolated failure clears it.
+        CircuitTrace.Hit(ctx.Guid, "hearth: proven stranded", ctx.Identity?.IslandStreak ?? 0);
+        await CastHearthAsync(ctx, now, $"is stranded (streak {ctx.Identity?.IslandStreak ?? 0})");
+        return true;
+    }
+
+    /// <summary>The own stone where an older core's bot would be ported. False when it cannot be used now.</summary>
+    private async Task<bool> TryHearthAsync(BotContext ctx, string why)
+    {
+        var now = DateTime.UtcNow;
+        if (!MayHearth(ctx, now)) { CircuitTrace.Hit(ctx.Guid, "hearth: not now (cooldown, state or just asked)"); return false; }
+        // It can walk here, it only finds nothing to do. Beside its own inn the stone changes nothing about that.
+        if (AtOwnInn(ctx)) { CircuitTrace.Hit(ctx.Guid, "hearth: already at the inn"); return false; }
+        await CastHearthAsync(ctx, now, why);
+        return true;
+    }
+
+    internal static bool AtOwnInn(BotContext ctx)
+        => ctx.Inn is { } inn && inn.Map == ctx.MapId && MathF.Abs(inn.X - ctx.Pos.X) < 200f && MathF.Abs(inn.Y - ctx.Pos.Y) < 200f;
+
+    private async Task CastHearthAsync(BotContext ctx, DateTime now, string why)
+    {
+        ctx.HearthRequestedUtc = now;
+        ctx.HoldStillUntil = now + HearthCast;
+        _executor.ClearPending(ctx);
+        if (!IsBotGroupOwned(ctx))
+        {   // cb:fold as after an escape port: plan afresh from the inn; every caller probes the cast
+            ctx.Quest = null;
+            ctx.Grind = null;
+            ctx.ClearObjective();
+        }
+        _logger.LogWarning("[HEARTH] {Name} {Why} @ {Pos} - casting own Hearthstone", ctx.Name, why, ctx.Pos);
+        await _executor.IssueNoWaitAsync(ctx, new BridgeCommand("SET_TASK", new { task = "HEARTH" }));
+    }
+
     /// <summary>
     /// [FINDING_020] Port a bot whose OWN start is isolated (BotIdentity.IslandStreak ≥ cap) to its
     /// level-band home. Unlike the FINDING_010 stranded escape this deliberately does NOT apply the
@@ -1204,8 +1342,9 @@ public sealed class BotBrain
     /// PORT_HOME in combat anyway). Clears the in-flight WAIT/failure so the planner re-plans from the
     /// new spot; keeps quest/grind state (the bot was mid-plan, nothing about its goals changed).
     /// </summary>
-    private async Task<bool> TryEscapeIslandAsync(BotContext ctx)
+    internal async Task<bool> TryEscapeIslandAsync(BotContext ctx)
     {
+        if (ctx.NormalRules) { CircuitTrace.Hit(ctx.Guid, "island: no port under normal rules"); return false; }
         var id = ctx.Identity;
         if (id == null || id.IslandStreak < IslandEscapeCap) { CircuitTrace.Hit(ctx.Guid, "island: no isolation streak"); return false; }
         if (ctx.Dead || ctx.InCombat || ctx.InPlayerParty || ctx.Conscripted || ctx.Possessed) { CircuitTrace.Hit(ctx.Guid, "island: ineligible state"); return false; }
@@ -1251,7 +1390,9 @@ public sealed class BotBrain
         if (ctx.NoPathQuarantinedOrder is { } quarantined)
         {
             CircuitTrace.Hit(ctx.Guid, "quarantine: existing quarantine present");
-            bool sameOrder = !ctx.Dead && ctx.GroupOrder.IsActive && ctx.GroupOrder == quarantined;
+            // Nobody ports a member out under normal rules, but the feet may have found a way since: try again now and then.
+            bool sameOrder = !ctx.Dead && ctx.GroupOrder.IsActive && ctx.GroupOrder == quarantined
+                && !(ctx.NormalRules && DateTime.UtcNow - ctx.NoPathQuarantinedUtc > TimeSpan.FromSeconds(45));
             if (sameOrder)
             {
                 CircuitTrace.Hit(ctx.Guid, "quarantine: same order still stamped, holding");
@@ -1317,6 +1458,7 @@ public sealed class BotBrain
 
         ctx.NoPathQuarantinedOrder = ctx.GroupOrder;
         ctx.NoPathQuarantinedDest = dest;
+        ctx.NoPathQuarantinedUtc = DateTime.UtcNow;
         _executor.ClearPending(ctx);
         ctx.Failure = null;
         ctx.ConsecutiveFailures = 0;
@@ -1340,7 +1482,7 @@ public sealed class BotBrain
             GroupPhase.TravelToGiver or GroupPhase.Accept or   // cb:fold pure helper, outcome probed at caller
             GroupPhase.TravelToTurnIn or GroupPhase.TurnIn or
             GroupPhase.GroupVendor or GroupPhase.HoldAtAnchor or
-            GroupPhase.GroupGrind or GroupPhase.GroupDefend => order.TargetPos,
+            GroupPhase.GroupGrind or GroupPhase.GroupDefend or GroupPhase.Errand => order.TargetPos,
             _ => null   // cb:fold pure helper, outcome probed at caller
         };
     }

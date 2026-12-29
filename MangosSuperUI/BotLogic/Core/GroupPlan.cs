@@ -113,7 +113,14 @@ public enum GroupPhase
     // ~80/hr, 33-45% of re-deaths inside 90s of the rez, every top corpse coordinate a dense
     // L8-10 camp (round-5 forensics). Defend = stand on the body, guard the rez and the
     // heal, pull nothing, leave together.
-    GroupDefend = 11
+    GroupDefend = 11,
+
+    // What a quest asks for besides killing and fetching (2026-12-28): cast on somebody, reach a place, use a thing. Those who
+    // hold the quest do it, each for itself; the others stand guard beside them. Gate: nobody who holds it still owes it.
+    Errand = 12,
+
+    // A party of five in a dungeon (2026-12-28), see DungeonDriver. TargetNpcEntry carries the DungeonStage, QuestId the map.
+    Dungeon = 13
 }
 
 // ---------------------------- GroupOrder (§7.1) ----------------------------
@@ -149,9 +156,13 @@ public readonly record struct GroupOrder
     public Vec4 TargetPos { get; }
     public ExecDirective Objective { get; }
 
+    /// <summary>The quest an Errand is for (0 in every other phase).</summary>
+    public int QuestId { get; }
+
     public GroupOrder(GroupPhase phase, int anchorGuid, int targetNpcEntry,
-        Vec4 targetPos, ExecDirective objective)
+        Vec4 targetPos, ExecDirective objective, int questId = 0)
     {
+        QuestId = questId;
         Phase = phase;
         AnchorGuid = anchorGuid;
         TargetNpcEntry = targetNpcEntry;
@@ -211,6 +222,14 @@ public readonly record struct GroupOrder
     public static GroupOrder GrindAt(int anchorGuid, Vec4 point)
         => new(GroupPhase.GroupGrind, anchorGuid, 0, point, ExecDirective.None);
 
+    /// <summary>Errand: the quest, whom it is about (0 = a place), and where.</summary>
+    public static GroupOrder Errand(int anchorGuid, int questId, int npcEntry, Vec4 place)
+        => new(GroupPhase.Errand, anchorGuid, npcEntry, place, ExecDirective.None, questId);
+
+    /// <summary>Dungeon: what the party does this moment, where, and on which map.</summary>
+    internal static GroupOrder Dungeon(int anchorGuid, Brain.DungeonStage stage, Vec4 at, int map)
+        => new(GroupPhase.Dungeon, anchorGuid, (int)stage, at, ExecDirective.None, map);
+
     /// <summary>GroupDefend (Axiom 2 hardened, 2026-07-04): converge on TargetPos (a corpse /
     /// rez position / healing member) and stand DEFENSIVE — SET_TASK IDLE on arrival, fight only
     /// what aggros, pull nothing. Used while any member is dead or healing off a rez. The point
@@ -254,6 +273,46 @@ public sealed class GroupPlan
     /// translation, never needs to survive longer than that.</summary>
     public BridgeCommand? LastVirtualCommand { get; set; }
 
+    /// <summary>What the whole party holds of its present objective, as last seen (-1 = not yet), and until when a gain lets it go on.</summary>
+    public int Haul { get; set; } = -1;
+
+    /// <summary>Five characters who collect twelve things each need more than the eight minutes one leg is given: the party of the Horde
+    /// was taken off three quests in the middle of the work (Dec 28, 2026). Whoever still gains goes on; four minutes without a gain end it.</summary>
+    internal bool GainLetsItGoOn(Outstanding pending, int haul, DateTime now)
+    {
+        bool gained = Haul >= 0 && haul > Haul;
+        Haul = haul;
+        if (!gained || pending.DeadlineUtc >= now + GainWindow) return false;
+        pending.DeadlineUtc = now + GainWindow;
+        return true;
+    }
+    internal static readonly TimeSpan GainWindow = TimeSpan.FromMinutes(4);
+
+    /// <summary>A trip goes on while the last of the party still comes nearer: forty yards nearer than ever before buy the same four minutes.</summary>
+    internal bool NearerLetsItGoOn(Outstanding pending, float yards, DateTime now)
+    {
+        if (NearestYards >= 0 && yards > NearestYards - 40f) return false;
+        bool nearer = NearestYards >= 0;
+        NearestYards = yards;
+        if (!nearer || pending.DeadlineUtc >= now + GainWindow) return false;
+        pending.DeadlineUtc = now + GainWindow;
+        return true;
+    }
+    internal float NearestYards { get; set; } = -1;
+
+    /// <summary>The clock of a leg stands still while the party does something else (trainer, smith, someone fallen). Both parties were
+    /// called off on the way to hand in a quest because those minutes were counted (Dec 28, 2026).</summary>
+    internal TimeSpan ClockStoodStill(Outstanding? pending, DateTime now)
+    {
+        var away = AskedUtc == default ? TimeSpan.Zero : now - AskedUtc;
+        AskedUtc = now;
+        if (pending == null || away < TimeSpan.FromSeconds(10)) return TimeSpan.Zero;
+        if (pending.SentUtc > now - away) away = now - pending.SentUtc;
+        pending.DeadlineUtc += away;
+        return away;
+    }
+    internal DateTime AskedUtc { get; set; }
+
     /// <summary>The union pool: every pool quest id the group is working this cluster (the
     /// union across present members' eligible pickups, sized by §6 min-headroom — the
     /// tightest member's free quest-log slots, NOT BatchCap). Rebuilt in Forming; the
@@ -290,6 +349,11 @@ public sealed class GroupPlan
     /// cooldown active.</summary>
     public DateTime? VendorWindowCooldownUntil { get; set; }
 
+    /// <summary>The present vendor window was opened for food, drink or ammunition, and no further one for that
+    /// opens before NextSupplyTripUtc, however this one ends (2026-12-27).</summary>
+    public bool SupplyTrip { get; set; }
+    public DateTime NextSupplyTripUtc { get; set; }
+
     /// <summary>Open (or re-affirm) the memoized vendor target for this window.</summary>
     public void SetVendorTarget(int npcEntry, Vec4 pos)
     {
@@ -303,6 +367,7 @@ public sealed class GroupPlan
     {
         VendorNpcEntry = 0;
         VendorPos = default;
+        SupplyTrip = false;
     }
 
     /// <summary>Axiom 1 (2026-07-04): the memoized GroupGrind clump point. Set when the phase is
@@ -330,6 +395,47 @@ public sealed class GroupPlan
     public DateTime LastDeathUtc { get; set; }
     public Vec4 LastSafePoint { get; set; }
     public bool HasLastSafePoint { get; set; }
+
+    /// <summary>Calm places on the way here, a hundred yards apart, the latest last, and where members fell in the last quarter of an hour. The last calm
+    /// place was where the party had stood shortly before, beside what killed it: of seven retreats on Dec 28, 2026 four led to the next deaths at
+    /// the same place within four minutes (FAULTS 158).</summary>
+    internal List<Vec4> CalmTrail { get; } = new();
+    internal List<(DateTime Utc, Vec4 At)> Fell { get; } = new();
+    internal Vec4 RetreatTo { get; set; }
+    internal Vec4? WaitAt { get; set; }
+    /// <summary>Where a party without a quest hunts, and until when.</summary>
+    internal (Vec4 At, DateTime Until)? HuntAt { get; set; }
+    internal bool FellNear(int map, float x, float y, float yards) => Fell.Any(f => f.At.Map == map && (f.At.X - x) * (f.At.X - x) + (f.At.Y - y) * (f.At.Y - y) < yards * yards);
+    private const float CalmStep = 100f, FarFromTheDead = 200f;
+
+    private static float Yards(Vec4 a, Vec4 b) => a.Map != b.Map ? float.MaxValue : MathF.Sqrt((a.X - b.X) * (a.X - b.X) + (a.Y - b.Y) * (a.Y - b.Y));
+
+    internal void Calm(Vec4 at)
+    {
+        if (CalmTrail.Count > 0 && Yards(CalmTrail[^1], at) < CalmStep) return;   // cb:fold every calm tick
+        CalmTrail.Add(at);
+        if (CalmTrail.Count > 40) CalmTrail.RemoveAt(0);   // cb:fold bounded memory
+    }
+
+    /// <summary>The latest calm place far from where somebody fell, else the last safe one.</summary>
+    internal Vec4 FallBackTo(DateTime now)
+    {
+        Fell.RemoveAll(f => now - f.Utc > BotIdentity.FallenFor);
+        var lately = Fell.Where(f => (now - f.Utc).TotalMinutes <= 15).ToList();
+        int k = CalmTrail.FindLastIndex(p => lately.All(f => Yards(f.At, p) >= FarFromTheDead) && (lately.Count == 0 || p.Map == lately[^1].At.Map));
+        return k >= 0 ? CalmTrail[k] : LastSafePoint;
+    }
+
+    /// <summary>Where the living of a beaten party wait for the others: a calm place, else the next town, else beside one who stands far from the dead.</summary>
+    internal Vec4? Refuge(DateTime now, IEnumerable<Vec4> living, Vec4? town = null)
+    {
+        var calm = FallBackTo(now);
+        if (CalmTrail.Contains(calm)) return calm;
+        if (town != null) return town;   // cb:fold named by the caller
+        foreach (var p in living)
+            if (Fell.Count > 0 && Fell.All(f => Yards(f.At, p) >= FarFromTheDead)) return p;
+        return null;
+    }
     public bool RetreatPending { get; set; }
     public DateTime? RetreatUntil { get; set; }
     public bool PendingGrinderDefer { get; set; }
@@ -344,6 +450,8 @@ public sealed class GroupPlan
     /// any resolved virtual WAIT (real group progress) and by ResetForForming.</summary>
     public string LastExhaustSet { get; set; } = "";
     public int ExhaustCycles { get; set; }
+    /// <summary>Normal rules: nothing left near, so quests of the next village count before the party settles down to grind.</summary>
+    internal bool WideReach { get; set; }
 
     /// <summary>The group's weakest present-member level captured when the current path_unsafe
     /// grind-lock BEGAN (2026-07-03). A path_unsafe lock waits ONLY on the weakest member's level
@@ -367,6 +475,27 @@ public sealed class GroupPlan
     /// member Level >= this + 2", so training is a whole-group, every-2-levels event — never a
     /// per-bot spawn reflex.</summary>
     public int TrainBaselineLevel { get; set; }
+
+    /// <summary>The dungeon this party is visiting; while it lasts everything else waits.</summary>
+    internal Data.DungeonVisit? Dungeon { get; set; }
+
+    /// <summary>Since when somebody of the party could pay for a lesson a trainer has for them (null: nobody).</summary>
+    internal DateTime? PupilsSince { get; set; }
+
+    /// <summary>The party walks to the town where most of its pupils have a trainer (null: it does not).</summary>
+    internal (Vec4 Place, DateTime Until)? SchoolTrip { get; set; }
+    internal DateTime NoSchoolBefore { get; set; }
+
+    /// <summary>The quest some of us carry and others here could still take: the party passes its giver first (QuestId 0 = none).</summary>
+    internal (int QuestId, DateTime Until) Late { get; set; }
+
+    /// <summary>The party was torn apart and meets here (null: it is together, or nobody noticed yet).</summary>
+    internal (Vec4 Place, DateTime Until)? Rejoin { get; set; }
+    internal DateTime NoRejoinBefore { get; set; }
+    internal bool RejoinTurned { get; set; }
+
+    /// <summary>When the party last went back to a giver for whom: once an hour for each quest, whatever comes of it.</summary>
+    internal Dictionary<int, DateTime> LateAsked { get; } = new();
 
     /// <summary>When the current Phase was entered (UTC). Drives the §2 / §3 phase TIMEOUT
     /// half of every gate (the bounded hold): the live-poll answers "are we done yet"; this

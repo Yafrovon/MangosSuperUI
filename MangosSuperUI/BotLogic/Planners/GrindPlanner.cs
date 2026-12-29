@@ -39,9 +39,17 @@ public sealed class GrindPlanner : IBotPlanner
     // [GRIND-RELOCATE] (FINDING_003 residual) — see the relocate block in PlanNext.
     private const float RelocateSearchRadius = 350f; // a modest walk, never a cross-zone trek
     private const float RelocateMinDist = 80f;       // beyond the 60yd grind leash — nearer is the same spot
+    private const int WalkRiskCeil = 6;             // normal rules: the most a dangerous road may be above the character (the Core uses the same)
     private const int RelocatePathDangerCeil = 5;    // corridor mobs over botLevel+this → reject the route
     private const int RelocateCooldownMin = 15;      // one relocate ATTEMPT per ~lock window (009 lesson: never at tick speed)
     private static readonly TimeSpan RelocateDeadline = TimeSpan.FromMinutes(3); // 350yd at ~7yd/s + recovery slack
+    // Under normal rules nobody is ported to a proven camp, so the way on foot may be longer and is tried more often.
+    private const float WalkSearchRadius = 1000f;
+    /// <summary>A hunting ground has at least so many creatures. With one of them 48 visits brought 4.7 kills each and 44 % none at all, with four to seven
+    /// 22 visits 18.4 and 18 % (Dec 28, 2026, 16:00 to 19:27, FAULTS 153).</summary>
+    private const int GroundCrowd = 4;
+    private const int WalkCooldownMin = 3;
+    private static readonly TimeSpan WalkDeadline = TimeSpan.FromMinutes(6);
     private const int GrindHubJumpCooldownMin = 10;  // bound a bad camp/data landing; never continent-ping-pong
     private const int GrindHubQuestRescanParkSec = 8; // wait for cross-map STATE, then select quests at the new camp
 
@@ -119,11 +127,35 @@ public sealed class GrindPlanner : IBotPlanner
             if (ctx.InCombat || ctx.InPlayerParty)
             {
                 CircuitTrace.Hit(ctx.Guid, "grind-hub: port blocked by combat/party, parking");
-                hid.WedgeBackoffUntil = DateTime.UtcNow.AddSeconds(GuardTownParkSec);
+                int pause = ctx.NormalRules && !ctx.InPlayerParty ? 10 : GuardTownParkSec;   // the fight passes, there is no port to wait for
+                hid.WedgeBackoffUntil = DateTime.UtcNow.AddSeconds(pause);
                 ctx.Grind = null;
                 _log.LogInformation("[GRIND-HUB] {Name} empty grind but combat/player-party blocks port — parking {P}s",
-                    ctx.Name, GuardTownParkSec);
+                    ctx.Name, pause);
                 return StepResult.Block("grind:hub-port-blocked");
+            }
+
+            if (ctx.NormalRules)
+            {
+                // A player walks on. The short grind-lock opens the relocate branch below; a quest that can be
+                // worked again releases it early, as for everybody (GoalSelector).
+                // The pause after a move is there so that nobody leaves before having hunted. Whoever walked here and finds nothing goes on at
+                // once: they stood about for two minutes, 67 times in six hours (Dec 28, 2026, FAULTS 123).
+                if (hid.GrindRelocateArrived)
+                {
+                    CircuitTrace.Hit(ctx.Guid, "grind: the new place is empty too, on to the next");
+                    ctx.RecordDeadGrindCell(ctx.Pos.X, ctx.Pos.Y);      // Haldguard (16) went to and fro between two such places for an hour
+                    hid.GrindRelocateArrived = false;
+                    hid.GrindRelocateCooldownUntil = null;
+                }
+                bool rested = !(hid.GrindRelocateCooldownUntil is DateTime tried && now < tried);
+                CircuitTrace.Hit(ctx.Guid, "grind: barren under normal rules, walking on instead of a port", rested ? 1 : 0);
+                hid.WedgeBackoffUntil = now.AddSeconds(rested ? GrindHubQuestRescanParkSec : GuardTownParkSec);
+                if (!(hid.GrindLockUntil is DateTime held && held > now.AddMinutes(WalkCooldownMin)))
+                    hid.GrindLockUntil = now.AddMinutes(WalkCooldownMin);
+                ctx.Grind = null;
+                _log.LogInformation("[GRIND] {Name} finds nothing to kill here ({Reason}), walks on", ctx.Name, empty.Reason);
+                return StepResult.Block("grind:walk-on");
             }
 
             if (hid.GrindHubJumpCooldownUntil is DateTime hcd && DateTime.UtcNow < hcd)
@@ -244,6 +276,9 @@ public sealed class GrindPlanner : IBotPlanner
                         }
                         ctx.RecordDeadGrindCell(rid.GrindRelocateX, rid.GrindRelocateY);
                     }
+                    // No way from here: the same ground was chosen again every three minutes, six times (Xanstrider, Dec 28, 2026, 16:29 to 16:45).
+                    if (rf.Reason == "no_way") ctx.RecordDeadGrindCell(rid.GrindRelocateX, rid.GrindRelocateY);
+                    if (ctx.NormalRules && rf.Reason == "path_unsafe") ctx.OnlyDeadlyWaysUtc = DateTime.UtcNow;
                     rid.ClearGrindRelocate();
                     ctx.Failure = null;
                     _log.LogInformation("[GRIND] {Name} relocate leg failed ({Reason}) — arming grind in place",
@@ -257,6 +292,7 @@ public sealed class GrindPlanner : IBotPlanner
                     {
                         CircuitTrace.Hit(ctx.Guid, "grind-relocate: arrived, arming at new spot");
                         rid.ClearGrindRelocate();   // arrived — fall through, arm at the NEW spot
+                        rid.GrindRelocateArrived = true;
                         _log.LogInformation("[GRIND] {Name} relocate arrived @ ({X:F0},{Y:F0}) — arming grind",
                             ctx.Name, snap.X, snap.Y);
                     }
@@ -272,17 +308,46 @@ public sealed class GrindPlanner : IBotPlanner
                     && _safety.IsLoaded)
                 {
                     CircuitTrace.Hit(ctx.Guid, "grind-relocate: attempt window opened");
-                    rid.GrindRelocateCooldownUntil = DateTime.UtcNow.AddMinutes(RelocateCooldownMin);
+                    rid.GrindRelocateCooldownUntil = DateTime.UtcNow.AddMinutes(ctx.NormalRules ? WalkCooldownMin : RelocateCooldownMin);
+                    rid.GrindRelocateArrived = false;
                     var rteam = ZoneSafetyMap.TeamFromFaction(rid.Faction);
+                    // Alone: one level above on the average and two at most to begin with. Ground of 17 with some of 19 killed Vorthorn (15) three times,
+                    // Berenmane (15) and Haldguard (16) on the day it was "fitting" (Dec 28, 2026, FAULTS 145).
+                    int easier = rid.EasierBy() + (ctx.NormalRules ? 1 : 0);
                     var cell = _safety.FindGrindCell(
-                        snap.MapId, snap.X, snap.Y, ctx.Level, RelocateSearchRadius, rteam,
+                        snap.MapId, snap.X, snap.Y, ctx.Level, ctx.NormalRules ? WalkSearchRadius : RelocateSearchRadius, rteam,
+                        highOffset: 2 - easier, dangerCeil: 3 - easier, minSpawn: ctx.NormalRules ? GroundCrowd : 1, onLand: ctx.NormalRules,
                         reject: (wx, wy) =>
                             ctx.IsDeadGrindCell(wx, wy)
                             || rid.IsPathBlacklisted(wx, wy)
+                            || rid.FellHere(snap.MapId, wx, wy, 1)
                             || _safety.IsEnemyGuardCell(snap.MapId, wx, wy, rteam)
                             || _safety.IsNoPathDest(snap.MapId, wx, wy)
                             || _safety.GetMaxCreatureLevelOnPath(snap.MapId, snap.X, snap.Y, wx, wy, rteam)
                                 > ctx.Level + RelocatePathDangerCeil);
+                    // Nobody is ported home under normal rules. Whoever stands where everything is far above them, every
+                    // way out leading past it, must still leave: the nearest fitting ground, at the risk of the road.
+                    bool risky = ctx.NormalRules && !(cell is { } near && near.DistYards >= RelocateMinDist);
+                    if (risky)
+                    {
+                        CircuitTrace.Hit(ctx.Guid, "grind-relocate: no quiet way out, taking the risky one");
+                        // And if everything within a thousand yards is far too easy: further, up to a land away. Berenmane (15) stood 47 minutes among
+                        // the wolves of Mulgore without a single kill (Dec 28, 2026, 17:37 to 18:24, FAULTS 150).
+                        foreach (var (radius, crowd) in new[] { (WalkSearchRadius, GroundCrowd), (2.5f * WalkSearchRadius, GroundCrowd), (WalkSearchRadius, 1),
+                                                                (5f * WalkSearchRadius, GroundCrowd), (5f * WalkSearchRadius, 1) })
+                            if (!(cell is { } far && far.DistYards >= RelocateMinDist)) cell = _safety.FindGrindCell(
+                            snap.MapId, snap.X, snap.Y, ctx.Level, radius, rteam,
+                            highOffset: 2 - easier, dangerCeil: 3 - easier, minSpawn: crowd, onLand: true,
+                            reject: (wx, wy) =>
+                                ctx.IsDeadGrindCell(wx, wy)
+                                || rid.IsPathBlacklisted(wx, wy)
+                                || rid.FellHere(snap.MapId, wx, wy, 1)
+                                || _safety.IsEnemyGuardCell(snap.MapId, wx, wy, rteam)
+                                || _safety.IsNoPathDest(snap.MapId, wx, wy)
+                                // Seven levels above is no risk any more, it is the end (level 18 against 4, Dec 27).
+                                || _safety.GetMaxCreatureLevelOnPath(snap.MapId, snap.X, snap.Y, wx, wy, rteam) > ctx.Level + WalkRiskCeil
+                                || (wx - snap.X) * (wx - snap.X) + (wy - snap.Y) * (wy - snap.Y) < RelocateMinDist * RelocateMinDist);
+                    }
                     if (cell is { } c && c.DistYards >= RelocateMinDist)
                     {
                         CircuitTrace.Hit(ctx.Guid, "grind-relocate: safe cell found, MOVE_TO issued", c.DistYards);
@@ -290,16 +355,17 @@ public sealed class GrindPlanner : IBotPlanner
                         rid.GrindRelocateMoveIssued = true;
                         rid.GrindRelocateX = c.X;
                         rid.GrindRelocateY = c.Y;
-                        rid.GrindRelocateZ = snap.Z;
+                        rid.GrindRelocateZ = ctx.NormalRules ? c.Z : snap.Z;   // a thousand yards on, the own height says nothing
                         ctx.SetStep("grind-relocate");
                         _log.LogInformation(
                             "[GRIND] {Name} barren grind-lock — relocating {D:F0}yd to cell ({X:F0},{Y:F0}) avg L{Avg:F0} max L{Max} spawns {N}",
                             ctx.Name, c.DistYards, c.X, c.Y, c.AvgLevel, c.MaxLevel, c.SpawnCount);
                         return StepResult.Send(
-                            new BridgeCommand("MOVE_TO", new { mapId = snap.MapId, x = c.X, y = c.Y, z = snap.Z }),
-                            "TASK_COMPLETE", RelocateDeadline);
+                            new BridgeCommand("MOVE_TO", new { mapId = snap.MapId, x = c.X, y = c.Y, z = rid.GrindRelocateZ, risky = risky ? 1 : 0 }),
+                            "TASK_COMPLETE", !ctx.NormalRules ? RelocateDeadline : TimeSpan.FromSeconds(Math.Max(WalkDeadline.TotalSeconds, c.DistYards / 3.0)));
                     }
                     // no viable safe cell in range — grind here exactly as before (attempt spent)
+                    if (ctx.NormalRules) ctx.OnlyDeadlyWaysUtc = DateTime.UtcNow;
                 }
             }
 

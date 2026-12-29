@@ -85,6 +85,10 @@ internal static class WaitOutcomeMatcher
                          || eventType.Equals("GRIND_BLOCKED", StringComparison.OrdinalIgnoreCase),
             "QUEST_INTERACT" => eventType.Equals("QUEST_INTERACT_FAIL", StringComparison.OrdinalIgnoreCase),   // cb:fold pure command/event table; caller probes final disposition
             "QUEST_CAST" => eventType.Equals("QUEST_CAST_FAIL", StringComparison.OrdinalIgnoreCase),   // cb:fold pure command/event table; caller probes final disposition
+            "OPEN_OBJECT" => eventType.Equals("OPEN_OBJECT_FAIL", StringComparison.OrdinalIgnoreCase),   // cb:fold as the next line
+            "QUEST_USE" => eventType.Equals("QUEST_USE_FAIL", StringComparison.OrdinalIgnoreCase),   // cb:fold pure command/event table; caller probes final disposition
+            "ENTER_DOOR" => eventType.Equals("DOOR_FAIL", StringComparison.OrdinalIgnoreCase),   // cb:fold pure command/event table; caller probes final disposition
+            "DUNGEON_STEP" => eventType.Equals("DUNGEON_STEP_FAIL", StringComparison.OrdinalIgnoreCase),   // cb:fold pure command/event table; caller probes final disposition
             "TRAIN_AT_NPC" => eventType.Equals("TRAIN_FAIL", StringComparison.OrdinalIgnoreCase),   // cb:fold pure command/event table; caller probes final disposition
             "SELL_ITEMS" => eventType.Equals("SELL_FAIL", StringComparison.OrdinalIgnoreCase),   // cb:fold pure command/event table; caller probes final disposition
             "REPAIR_AT_NPC" => eventType.Equals("REPAIR_FAIL", StringComparison.OrdinalIgnoreCase),   // cb:fold pure command/event table; caller probes final disposition

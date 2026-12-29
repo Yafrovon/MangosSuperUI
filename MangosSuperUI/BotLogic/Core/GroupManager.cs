@@ -207,6 +207,9 @@ public class GroupManager
         return true;
     }
 
+    /// <summary>One of them has been gone for a while: does the party go on without it (others are still there), or is everybody gone?</summary>
+    internal static bool GoesOnWithout(IEnumerable<int> members, int gone, Func<int, bool> connected) => members.Any(m => m != gone && connected(m));
+
     /// <summary>Remove a single bot from its group. If group drops to 1, disband.</summary>
     public bool RemoveFromGroup(int botGuid)
     {

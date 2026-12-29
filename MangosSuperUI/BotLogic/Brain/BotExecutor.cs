@@ -67,6 +67,17 @@ public sealed class BotExecutor
     }
 
     /// <summary>
+    /// What no player can do, and so what a character with STATE normal_rules = 1 is never told to do
+    /// (contract of 2026-12-27): be revived, set down somewhere, ported home or taken out of combat by
+    /// command. Its own Hearthstone (SET_TASK HEARTH) is no such thing. The planners keep to this
+    /// themselves; this is the last gate before the bridge.
+    /// </summary>
+    internal static bool BreaksNormalRules(bool normalRules, BridgeCommand cmd)
+        => normalRules && (cmd.Type is "RESURRECT" or "TELEPORT_TO" or "RESET_COMBAT_STUCK"
+            || cmd.Type == "SET_TASK" && cmd.Payload.TryGetValue("task", out var task)
+               && string.Equals(task?.ToString(), "PORT_HOME", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
     /// Issue a WAIT command for a bot: record the outstanding command on the
     /// context, then send it. ExpectedEvent + deadline come from the planner (the
     /// §5b.1 wire table). After this returns, ctx.Pending is armed and the
@@ -82,6 +93,15 @@ public sealed class BotExecutor
         {
             CircuitTrace.HitNote(ctx.Guid, "issue: refused (externally controlled)", cmd.Type);
             _logger.LogDebug("[EXEC] {Name} refuse {Type} (externally controlled)", ctx.Name, cmd.Type);
+            return;
+        }
+
+        if (BreaksNormalRules(ctx.NormalRules, cmd))
+        {
+            // The planners do not ask for these; whoever still does gets a failed step, not a silent wait.
+            CircuitTrace.HitNote(ctx.Guid, "issue: refused (character plays by normal rules)", cmd.Type);
+            _logger.LogWarning("[EXEC] {Name} refuse {Type}: this character plays by normal rules", ctx.Name, cmd.Type);
+            ctx.Failure = new WaitFailure { CommandType = cmd.Type, Reason = "normal_rules", Utc = DateTime.UtcNow };
             return;
         }
 
@@ -121,6 +141,7 @@ public sealed class BotExecutor
             SentUtc = now,
             DeadlineUtc = now + deadline,
             IsObjectiveGrind = objectiveGrind,
+            Order = ctx.GroupOrder,
             // Interruptible: an objective leg (incl. the phase-4b lone-far trek) carries a rescan clock so
             // BotBrain step 3c re-evaluates it on a cadence while the WAIT is pending — QuestPlanner.Rescan
             // re-gathers around the bot's CURRENT position and PREEMPTS the trek if a closer quest folds in
@@ -222,6 +243,13 @@ public sealed class BotExecutor
         {
             CircuitTrace.HitNote(ctx.Guid, "fire: refused (externally controlled)", cmd.Type);
             _logger.LogDebug("[EXEC] {Name} refuse {Type} (externally controlled)", ctx.Name, cmd.Type);
+            return;
+        }
+
+        if (BreaksNormalRules(ctx.NormalRules, cmd))
+        {
+            CircuitTrace.HitNote(ctx.Guid, "fire: refused (character plays by normal rules)", cmd.Type);
+            _logger.LogWarning("[EXEC] {Name} refuse {Type}: this character plays by normal rules", ctx.Name, cmd.Type);
             return;
         }
 
@@ -607,6 +635,28 @@ public sealed class BotExecutor
             : (pending.CorrelationId > 0
                 && evt.CorrelationId == pending.CorrelationId
                 && WaitOutcomeMatcher.Classify(pending, evt) == WaitOutcomeMatcher.Disposition.Negative);
+        if (evt.EventType == "HEARTH")
+        {
+            CircuitTrace.HitNote(ctx.Guid, "event: own Hearthstone reported", evt.Data ?? "");
+            ctx.ObserveHearth(evt.Data, DateTime.UtcNow);
+        }
+        if (evt.EventType is "DUNGEON_STEP_ACK" or "DUNGEON_STEP_FAIL")
+        {
+            CircuitTrace.HitNote(ctx.Guid, "event: a step in the dungeon reported", evt.Data ?? "");
+            ctx.DungeonReport = evt.Data;
+        }
+        if (evt.EventType is "NO_WAY" or "PATH_UNSAFE")
+        {
+            var way = ParsePipe(evt.Data);
+            CircuitTrace.HitNote(ctx.Guid, "event: no way, or a deadly one", evt.Data ?? "");
+            if (way.TryGetValue("dest_x", out var nx) && way.TryGetValue("dest_y", out var ny))
+            {
+                var there = (ParseF(nx), ParseF(ny), DateTime.UtcNow);
+                if (evt.EventType == "NO_WAY") ctx.NoWayTo = there; else ctx.DeadlyWayTo = there;   // cb:fold the note above says which
+            }
+        }
+        if (evt.EventType == "CORPSE_RUN")
+            CircuitTrace.HitNote(ctx.Guid, "event: the way back from death reported", evt.Data ?? "");
         if (evt.EventType == "MOVE_FAILED" && moveFailureBelongsHere && ctx.Identity is { } idNoPath)
         {
             CircuitTrace.Hit(ctx.Guid, "event: MOVE_FAILED durable bookkeeping");
@@ -623,16 +673,23 @@ public sealed class BotExecutor
             // Post-FINDING_011 such a bot has no move that succeeds, so count consecutive isolated fails
             // from the SAME spot (WAIT or fire-and-forget alike — same reasoning as the no_path streak
             // above) and let BotBrain.TryEscapeIslandAsync port it out. Moving >10yd resets the streak.
-            if (mfk.TryGetValue("start_isolated", out var iso) && iso == "1")
+            if (!ctx.Dead) ctx.NoWayUtc = DateTime.UtcNow;
+            bool isolated = mfk.TryGetValue("start_isolated", out var iso) && iso == "1";
+            ctx.IsolatedStart = isolated ? (ctx.BridgeSessionId, ctx.MapId, ctx.Pos, DateTime.UtcNow) : null;
+            if (isolated)
             {
                 CircuitTrace.Hit(ctx.Guid, "event: start-isolated fail counted");
                 float sdx = ctx.Pos.X - idNoPath.IslandStreakX, sdy = ctx.Pos.Y - idNoPath.IslandStreakY;
-                if (idNoPath.IslandStreak == 0 || (sdx * sdx + sdy * sdy) > 10f * 10f)
+                // Shut in on a tower or a ledge of thirty yards they walk about and fail from a new spot each time (Dec 28,
+                // 2026: Tiragarde Keep, forty minutes). No way out to sixty yards around means the same island all the same.
+                float sameIsland = ctx.NormalRules ? 45f : 10f;
+                if (idNoPath.IslandStreak == 0 || (sdx * sdx + sdy * sdy) > sameIsland * sameIsland)
                 {
                     CircuitTrace.Hit(ctx.Guid, "event: island streak restarted (new spot)");
                     idNoPath.IslandStreak = 0;
                     idNoPath.IslandStreakX = ctx.Pos.X;
                     idNoPath.IslandStreakY = ctx.Pos.Y;
+                    idNoPath.IslandStreakSinceUtc = DateTime.UtcNow;
                 }
                 idNoPath.IslandStreak++;
             }
@@ -758,6 +815,14 @@ public sealed class BotExecutor
                 ctx.FreeSlots);
         }
 
+        // The money can run out halfway through, and the answer does not say so.
+        if (ctx.NormalRules && pending.CommandType == "REPAIR_AT_NPC" && evt.EventType == "REPAIR_ACK")
+        {
+            CircuitTrace.Hit(ctx.Guid, "event: repair paid, smith not asked again for a while", ctx.Durability);
+            var paid = ParsePipe(evt.Data);
+            ctx.RepairPaidOrRefused(paid.TryGetValue("copper_total", out var rest) && long.TryParse(rest, out var purse) ? purse : ctx.Copper, DateTime.UtcNow);
+        }
+
         bool combatStillResetAck = pending.CommandType.Equals(
                 BotBrain.CombatStillResetCommandType,
                 StringComparison.OrdinalIgnoreCase)
@@ -860,6 +925,14 @@ public sealed class BotExecutor
             : evt.EventType == "TRAIN_FAIL" ? "train_fail"
             : kv.TryGetValue("reason", out var r) ? r
             : FirstBareSegment(evt.Data);
+
+        // Apply only after the exact WAIT was consumed. A late failure
+        // from another visit must never suppress this member's repair.
+        if (pending.CommandType == "REPAIR_AT_NPC" && reason == "not_enough_gold")
+        {
+            CircuitTrace.Hit(ctx.Guid, "event: smith refused for want of copper, not asked again for a while", ctx.Copper);
+            ctx.RepairPaidOrRefused(kv.TryGetValue("copper_total", out var left) && long.TryParse(left, out var purse) ? purse : ctx.Copper, DateTime.UtcNow);
+        }
 
         Vec4? dest = null;
         if (kv.TryGetValue("dest_x", out var dxs) && kv.TryGetValue("dest_y", out var dys))
