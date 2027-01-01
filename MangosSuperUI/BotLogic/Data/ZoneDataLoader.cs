@@ -398,6 +398,8 @@ public class ZoneDataLoader
     /// <summary>The merchant a character without a party goes to when its own supplies run low (2026-12-27): near, and
     /// a little farther for one who has more of what is missing.</summary>
     internal const float OwnSupplyTrip = 1200, WorthPerNeed = 250;
+    internal List<Vec4> ShopsAround(Vec4 at, float yards) => !_vendorsByMap.TryGetValue(at.Map, out var all) ? new()
+        : all.Where(v => { float d = DistSq(v.X, v.Y, at.X, at.Y); return d > 1f && d <= yards * yards; }).Select(v => new Vec4(v.X, v.Y, v.Z, v.MapId)).ToList();
     internal NpcLocation? OwnSupplyVendor(BotContext m, IReadOnlyCollection<Vec4>? closed = null)
     {
         if (_stock == null || !_vendorsByMap.TryGetValue(m.MapId, out var vendors)) return null;   // cb:fold no data yet, the caller probes the missing merchant

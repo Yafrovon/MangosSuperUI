@@ -305,7 +305,8 @@ app.Services.GetRequiredService<BotBrainService>().Dungeons = app.Services.GetRe
 var schools = app.Services.GetRequiredService<SpellProgressionLoader>();
 MangosSuperUI.BotLogic.Brain.GroupCoordinator.School = (m, from) => m.Identity is { } pupil
     && schools.GetNearestTrainer(pupil.ClassId, from.Map, from.X, from.Y, beyondReach: pupil.TrainersBeyondReach, level: m.Level,
-        playerGroups: MangosSuperUI.BotLogic.Core.BotIdentity.PlayerGroupMask(pupil.Race)) is { } trainer
+        playerGroups: MangosSuperUI.BotLogic.Core.BotIdentity.PlayerGroupMask(pupil.Race),
+        maxDistance: SpellProgressionLoader.SchoolReach(pupil.PupilSinceUtc, DateTime.UtcNow)) is { } trainer
         ? new MangosSuperUI.BotLogic.Core.Vec4(trainer.X, trainer.Y, trainer.Z, trainer.Map) : null;
 await app.Services.GetRequiredService<ZoneSafetyMap>().LoadAsync();
 // Vendor/innkeeper NPC cache — backs MaintenancePlanner.GetNearestVendor. Was registered

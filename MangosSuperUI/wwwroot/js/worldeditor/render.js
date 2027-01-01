@@ -744,6 +744,13 @@ export function safeDispose(root) {
 // (added later as it loads) → InstancePool's wmoGroup + doodadGroup
 // (already added by ObjectStream.attachTo).
 
+// What sits above the canvas: the page header and toolbar (130) plus the site's
+// second nav bar. Matches the #weCanvas height in Views/WorldEditor/Index.cshtml.
+function pageChromeHeight() {
+    const subnav = document.querySelector('.subnav');
+    return 130 + (subnav ? subnav.offsetHeight : 0);
+}
+
 export class Viewport {
     constructor(editor, canvas) {
         this.editor = editor;
@@ -805,7 +812,7 @@ export class Viewport {
         this._preFsHeight = 0;
         window.addEventListener('resize', () => this.resize());
         this.resize();
-        this._preFsHeight = this.canvas.clientHeight || (window.innerHeight - 130);
+        this._preFsHeight = this.canvas.clientHeight || (window.innerHeight - pageChromeHeight());
 
         // FPS counter
         this._fpsCounter = 0;
@@ -858,7 +865,7 @@ export class Viewport {
             w = parent.clientWidth;
             h = this._preFsHeight > 0
                 ? this._preFsHeight
-                : Math.max(400, window.innerHeight - 130);
+                : Math.max(400, window.innerHeight - pageChromeHeight());
             if (h > window.innerHeight - 60) h = window.innerHeight - 60;
         }
         this.rig.camera.aspect = w / h;

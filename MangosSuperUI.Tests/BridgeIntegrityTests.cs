@@ -364,6 +364,7 @@ public sealed class BridgeIntegrityTests
         Assert.Equal(10, context.Failure?.Dest?.X);
         Assert.Equal(27, context.Failure?.DangerLevel);
         Assert.Equal(3, context.ConsecutiveFailures);
+        Assert.Equal((10f, 20f), (context.DeadlyWayTo!.Value.X, context.DeadlyWayTo.Value.Y));   // its party hears of it too (FAULTS 171)
     }
 
     [Fact]

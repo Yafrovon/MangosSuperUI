@@ -517,7 +517,7 @@ public class HomeController : Controller
 
         CheckPath(checks, "Maps Directory", vm.MapsDataPath, required: false,
             filePattern: "*.map", expectedMin: 100,
-            detail: "World Map terrain Z-resolution. Without this, objects spawn at Z=0.",
+            detail: "World Map terrain height lookup. Without this, clicked points show no Z.",
             fix: "Set Vmangos:MapsDataPath in Settings to your VMaNGOS data/maps directory.");
 
         CheckPath(checks, "Bin Directory", vm.BinDirectory, required: true,

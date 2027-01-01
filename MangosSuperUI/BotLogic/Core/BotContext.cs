@@ -114,6 +114,9 @@ public sealed class NoWaitCommandOwner
 // (the no_path-plateau fix). The brain clears it once consumed.
 public sealed class WaitFailure
 {
+    /// <summary>The prey of a hunt that found nobody (GRIND, no_target), and whether the party's planner knows no other place for it.</summary>
+    public int Prey { get; init; }
+    public bool Answered { get; set; }
     public string CommandType { get; init; } = "";   // the command that failed (MOVE_TO / QUEST_INTERACT)
     public string Reason { get; init; } = "";          // no_path / no_progress / empty_path / cross_map / path_unsafe / interact reason
     public Vec4? Dest { get; init; }                    // failed destination (for blacklist / last-leg force detection)
@@ -124,6 +127,14 @@ public sealed class WaitFailure
     /// found it cannot path ~20yd in any direction (navmesh island / WMO pocket / water). The failure
     /// says nothing about the destination — do NOT feed it into the fleet no-path memory.</summary>
     public bool StartIsolated { get; init; }
+    /// <summary>no_way with shut=1: the ground of the goal hangs together with nothing we stand on. Said before setting out (FAULTS 271).</summary>
+    public bool Shut { get; init; }
+
+    /// <summary>QUEST_INTERACT_FAIL npc_not_found: where the giver is just now, if the Core knows (FAULTS 327).</summary>
+    public Vec4? NpcAt { get; init; }
+
+    /// <summary>MOVE_FAILED reason=no_ship: the harbour that would serve, on the map we are on. To be gone to first (FAULTS 202).</summary>
+    public Vec4? Pier { get; init; }
 
     public double AgeSec => (DateTime.UtcNow - Utc).TotalSeconds;
 }
@@ -139,6 +150,8 @@ public sealed class WaitFailure
 // on every (re)entry to Questing, so shelving survives goal bounces for free.
 public sealed class BatchQuest
 {
+    /// <summary>How near we have been to its giver, as long as it is not taken yet.</summary>
+    internal float NearestToGiver { get; set; } = float.MaxValue;
     public int QuestId { get; init; }
     public QuestNode Node { get; init; } = null!;
     public bool Accepted { get; set; }      // in the log (resumed) or QUEST_ACCEPT_ACK'd this run
@@ -167,6 +180,9 @@ public sealed class QuestScratch
     // QuestPlanner's "casting" step). Lets a multi-spell script-credited kit (e.g. Garments'
     // [heal, fortify]) fire one spell per QUEST_CAST across ticks. Irrelevant to non-cast legs.
     public int CastIndex { get; set; }
+
+    /// <summary>What the hunt of the active quest is for, until it is done.</summary>
+    internal (int Entry, int Quest)? Hunting { get; set; }
 
     /// <summary>The deed (a place to reach, a thing to use) under way, and the places where nothing was found.</summary>
     public QuestDeed? Deed { get; set; }
@@ -305,6 +321,8 @@ public sealed class QuestLogEntry
     public int Status { get; set; }                       // VMaNGOS QUEST_STATUS — COMPLETE=1, INCOMPLETE=3 (counterintuitive; NONE=0, UNAVAILABLE=2)
     public int[] MobCounts { get; set; } = new int[4];    // per-slot kill counts, indexed by (QuestObjective.Slot - 1)
     public int[] ItemCounts { get; set; } = new int[4];   // per-slot item counts, indexed by (QuestItemReq.Slot - 1)
+    /// <summary>Everything counted so far, killed or collected.</summary>
+    public int Gained => MobCounts.Sum() + ItemCounts.Sum();
 }
 
 // ----------------------------- Group (Phase 5) -----------------------------
@@ -486,6 +504,32 @@ public sealed class BotContext
     // ---- progress ----
     public DateTime LastProgressUtc { get; set; } = DateTime.UtcNow;  // acknowledged/outcome progress; physical travel is tracked separately
     public DateTime LastKillUtc { get; set; }
+
+    /// <summary>What the smith will want before a lesson may be paid: worn to half and less, about 0.6 copper for each lost percent and level (146 repairs, 80 % cost less). Nine of 166 lessons in a day took
+    /// that money: Bearraven paid 2,000 with gear at 40 %, had 545 copper at the smith's, died twice more and wore nothing whole after that (main world, Dec 30, 2026, 13:28, FAULTS 297).</summary>
+    internal static int SmithFirst(int durability, int level) => durability is > 50 or < 0 ? 0 : (int)((100 - durability) * level * 0.6f);
+
+    /// <summary>What was killed in the last minutes, and where, for whoever asks whether the hunt is good here (FAULTS 296). Gray ones do not count.</summary>
+    internal List<(DateTime Utc, int Entry, float X, float Y, int Map)> KillsLately { get; } = new();
+    internal void NoteKill(int entry, DateTime now)
+    {
+        KillsLately.RemoveAll(k => now - k.Utc > TimeSpan.FromMinutes(5));
+        KillsLately.Add((now, entry, Pos.X, Pos.Y, MapId));
+    }
+    /// <summary>Since when one hunts on, and when that was last decided; and until when not at all, after a try that found nothing. Not by the place: Epicroot followed the herd, 500 yards in ten minutes,
+    /// and every new place would have begun the time anew (second world, Dec 30, 2026, 14:20).</summary>
+    internal (DateTime Since, DateTime Last)? Staying { get; set; }
+    internal DateTime NoStayBefore { get; set; }
+
+    /// <summary>Whether we go after this giver once more: three times within ten minutes.</summary>
+    internal bool GoesAfter(int npc, DateTime now)
+    {
+        if (_after.Npc != npc || now - _after.Since > TimeSpan.FromMinutes(10)) _after = (npc, 0, now);   // cb:fold pure judgement, the caller names the outcome
+        if (_after.Times >= 3) return false;   // cb:fold as above
+        _after.Times++;
+        return true;
+    }
+    private (int Npc, int Times, DateTime Since) _after;
     public DateTime LastQuestAdvanceUtc { get; set; }
     public DateTime LastLevelUtc { get; set; }
     public float LastPosDelta { get; set; }
@@ -623,6 +667,21 @@ public sealed class BotContext
         var k = ((int)MathF.Round(x / 100f), (int)MathF.Round(y / 100f));
         return _deadGrindCells.Contains(k);
     }
+    // Hunting grounds the Core would not let us walk to. Nobody remembered them: Vorthorn (30), in a village among beasts of 35 and more, was sent to two of them 400 yards apart in Stonetalon,
+    // 4,400 and 4,700 yards away, and stood in between for three minutes each time; Crazyreaper seventeen minutes without a kill (main world, Dec 31, 2026, 16:35 to 16:53, FAULTS 346).
+    // Far away the neighbours lie at the end of the same road.
+    private readonly List<(float X, float Y, float Yards, DateTime Utc)> _refusedGrounds = new();
+    private static readonly TimeSpan RefusedFor = TimeSpan.FromMinutes(20);
+    internal void RecordRefusedGround(float x, float y, DateTime now)
+    {
+        _refusedGrounds.RemoveAll(g => now - g.Utc > RefusedFor);
+        float dx = x - Pos.X, dy = y - Pos.Y;
+        _refusedGrounds.Add((x, y, dx * dx + dy * dy > 1000f * 1000f ? 500f : 100f, now));
+    }
+    internal bool IsRefusedGround(float x, float y, DateTime now) => _refusedGrounds.Any(g => now - g.Utc <= RefusedFor && (g.X - x) * (g.X - x) + (g.Y - y) * (g.Y - y) <= g.Yards * g.Yards);
+    /// <summary>One look for a road costs the server up to half a second: four in five minutes, then a pause as before.</summary>
+    internal bool MayAskForAnother(DateTime now) => _refusedGrounds.Count(g => now - g.Utc < TimeSpan.FromMinutes(5)) < 4;
+
     /// <summary>A real kill/level — the area works, so forget the dead-cell history and the fail streak.</summary>
     public void OnGrindProgress()
     {
@@ -663,6 +722,16 @@ public sealed class BotContext
     /// <summary>The party has let its members go to their trainers until then.</summary>
     internal DateTime TrainLeaveUntil { get; set; }
 
+    /// <summary>One of a party that has not said anything yet: the web app or the server has just started, and the first decision falls before the party's first order. Torhoof set out alone for a
+    /// teacher 6,700 yards of road away in that half second, and the other four waited (main world, Dec 30, 2026, 15:13:56, FAULTS 301). Not for ever: the others may be gone.</summary>
+    internal bool AwaitsTheParty(DateTime now) => NormalRules && Identity is { IsGrouped: true } && now - BornUtc < TimeSpan.FromMinutes(3);
+    internal DateTime BornUtc { get; set; } = DateTime.UtcNow;
+
+    /// <summary>In a party's errand to things in crates and nests: the one this member opens, and what came of the last (null = opened). Handed out by the party's planner,
+    /// so that five who each need their own do not run to the same one (FAULTS 311).</summary>
+    internal PartyBox? Box { get; set; }
+    internal (PartyBox Box, string? Failed)? BoxDone { get; set; }
+
     /// <summary>In a party's errand: which spell of the kit is next (GroupPhase.Errand).</summary>
     internal int ErrandCast { get; set; }
 
@@ -683,6 +752,48 @@ public sealed class BotContext
     internal static readonly TimeSpan RepairRetry = TimeSpan.FromMinutes(15);
     // Three silver at level 10, thirty at 30, one gold at 60.
     internal bool RepairWorthAsking => DateTime.UtcNow >= RepairRetryUtc || RepairRefusedCopper is long had && Copper >= had + 3L * Level * Level;
+    /// <summary>When this one was last sent to the meeting point of its party (GroupDefendPoint).</summary>
+    internal DateTime ConvergeSentUtc { get; set; }
+    /// <summary>When the way to a smith was last refused while a piece of gear was broken.</summary>
+    internal DateTime? NoWayToSmithUtc { get; set; }
+    /// <summary>The party goes home by its stones, all at once (GroupCoordinator.HomeForTheSmith).</summary>
+    internal DateTime? HomeTogetherUtc { get; set; }
+
+    /// <summary>When the party was last on its way to a merchant together; null when that trip was given up or is over.</summary>
+    internal DateTime? PartyShopsUtc { get; set; }
+    /// <summary>The party has given a trip to a merchant up or knows none: each may go alone for a while.</summary>
+    internal DateTime? MayShopAloneUtc { get; set; }
+    /// <summary>Since when this one has needed a merchant without a break.</summary>
+    internal DateTime? NeedsShopSinceUtc { get; set; }
+
+    /// <summary>Where this one found no path lately, and when the party's planner saw that only this one finds none there (GroupCoordinator.CutOff).</summary>
+    internal List<(float X, float Y, DateTime Utc)> NoPaths { get; } = new();
+    internal DateTime? CutOffUtc { get; set; }
+
+    private (float X, float Y, int Times, DateTime Utc)? _noPath;
+    /// <summary>No path to the same place, asked four times within a minute and a half of each other: there is no way. A party stood before a hole in the ground and
+    /// asked 135 times in five minutes, until its time was up (main world, Dec 29, 2026, 22:05, FAULTS 256).</summary>
+    internal void NoPathAgain(float x, float y, DateTime now)
+    {
+        bool same = _noPath is { } n && now - n.Utc < TimeSpan.FromSeconds(90) && Math.Pow(n.X - x, 2) + Math.Pow(n.Y - y, 2) <= 40.0 * 40.0;
+        int times = same ? _noPath!.Value.Times + 1 : 1;
+        _noPath = (x, y, times, now);
+        NoPaths.RemoveAll(p => now - p.Utc > TimeSpan.FromMinutes(12));
+        NoPaths.Add((x, y, now));
+        if (times < 4) return;
+        CircuitTrace.Hit(Guid, "event: no path there again and again", times);
+        NoWayTo = (x, y, now);
+    }
+
+    private (float X, float Y, int Map, int Quest, DateTime Utc)? _handedBack;
+    /// <summary>An errand came back as too dangerous. True if another one did so from the same spot a moment ago: then those beside us are at fault and not the quest.
+    /// Vorhand came to life again in a camp, and thirteen quests were put aside within three minutes (main world, Dec 29, 2026, 20:39, FAULTS 253).</summary>
+    internal bool TheSpotIsAtFault(int quest, DateTime now)
+    {
+        bool same = _handedBack is { } h && h.Quest != quest && h.Map == MapId && now - h.Utc < TimeSpan.FromMinutes(4) && Math.Pow(h.X - Pos.X, 2) + Math.Pow(h.Y - Pos.Y, 2) <= 40.0 * 40.0;
+        _handedBack = (Pos.X, Pos.Y, MapId, quest, now);
+        return same;
+    }
     internal bool RepairDueBelow(int threshold) => Durability < threshold && RepairWorthAsking;
     internal void RepairPaidOrRefused(long purse, DateTime now)
     {
@@ -707,6 +818,19 @@ public sealed class BotContext
     internal string? DungeonReport { get; set; }
     /// <summary>Where a fallen member is to be guarded: its body while it runs back to it, else where it is.</summary>
     internal Vec4 FallenAt => NormalRules && ObservedBody is { } lies ? lies : new Vec4(Pos.X, Pos.Y, Pos.Z, MapId);
+    /// <summary>The highest level among those who beat us, as long as we lie there; 0 = nobody known.</summary>
+    internal int FellToLevel { get; private set; }
+
+    // ...|by=7873:34:100+7874:33:98   entry, level and health of each
+    internal static int KillersLevel(string? data)
+    {
+        int at = data?.IndexOf("|by=", StringComparison.Ordinal) ?? -1;
+        if (at < 0) return 0;   // cb:fold nobody named
+        string by = data![(at + 4)..];
+        int end = by.IndexOf('|');
+        return (end < 0 ? by : by[..end]).Split('+').Select(k => k.Split(':')).Select(p => p.Length > 1 && int.TryParse(p[1], out int level) ? level : 0).DefaultIfEmpty(0).Max();
+    }
+
     /// <summary>No way led from here to the body: when, where and on which map.</summary>
     internal (DateTime Utc, Vec3 At, int Map)? NoWayFromGrave { get; set; }
     /// <summary>When a walk of the living one was last refused for want of a way.</summary>
@@ -733,6 +857,9 @@ public sealed class BotContext
             case "done":   // cb:fold pure reading of one event; the executor probes phase and reason
                 HoldStillUntil = null;
                 NoWayFromGrave = null;
+                LastProgressUtc = now;   // at the inn everything begins anew
+                // The smith of this town was refused from far away, for the enemies on the road. Now we stand beside him.
+                if (Inn is { } inn) Identity?.ShopsBeyondReach.RemoveAll(s => s.At.Map == inn.Map && MathF.Abs(s.At.X - inn.X) < 250f && MathF.Abs(s.At.Y - inn.Y) < 250f);
                 break;
             case "failed" or "refused":   // cb:fold pure reading of one event; the executor probes phase and reason
                 HoldStillUntil = null;
@@ -751,6 +878,21 @@ public sealed class BotContext
     }
     internal bool ShutIn(DateTime now)
         => _shutIn is { } s && s.Last - s.First >= TimeSpan.FromSeconds(45) && now - s.Last < TimeSpan.FromMinutes(2) && s.Map == MapId && s.At.Dist3D(Pos) < 40f;
+
+    private (Vec3 At, int Map, DateTime Since, int Steps)? _stay;
+    private DateTime? _fightSince;
+    /// <summary>Eight minutes at one place without beating anything, and either a few steps out of a hollow and back in it again and again, or a fight of five minutes that does not end: caught.
+    /// Rendblade was in a hollow of Ashenvale for 43 minutes, 19 such steps, beside a bear that neither could rightly reach (main world, Dec 30, 2026, 23:38 to 00:21, FAULTS 321).
+    /// Alone only: a party would be torn apart by it.</summary>
+    internal void NoteStay(DateTime now)
+    {
+        if (Dead || !NormalRules || WeakSec > 0 || Identity is { IsGrouped: true }) { _stay = null; _fightSince = null; return; }
+        _fightSince = InCombat ? _fightSince ?? now : null;
+        if (_stay is not { } s || s.Map != MapId || s.At.Dist3D(Pos) >= 40f || LastKillUtc > s.Since) { _stay = (Pos, MapId, now, 0); return; }
+        if (now - s.Since >= TimeSpan.FromMinutes(8) && (s.Steps >= 3 || _fightSince is { } fight && now - fight >= TimeSpan.FromMinutes(5)))
+            _shutIn = (now.AddMinutes(-1), now, Pos, MapId);   // cb:fold a proof only; the hearth rule probes it
+    }
+    internal void NotePocket() { if (_stay is { } s) _stay = (s.At, s.Map, s.Since, s.Steps + 1); }
 
     // No floor within reach and the land eight yards or more above the head: inside a hill, nobody has to wait for a second report
     // (Silentlava, Dec 28, 2026: a quarter of an hour 22 yards under the Barrens).
@@ -809,10 +951,18 @@ public sealed class BotContext
         if (evt.EventType is "DEATH" or "RESPAWN")
         {
             ObservedBody = evt.EventType == "DEATH" ? ReadBody(evt.Data) : null;
+            FellToLevel = evt.EventType == "DEATH" ? KillersLevel(evt.Data) : 0;   // cb:fold read with the body
             RunningToCorpse = false;
+            // A new life begins with a fresh clock. Lostearth rose, rested for its mana and was called stuck because of the time as a ghost; the walk to
+            // another ground was dropped before the first step, and it hunted on where it had died twice (Dec 28, 2026, 23:50, FAULTS 173).
+            if (NormalRules && evt.EventType == "RESPAWN") LastProgressUtc = DateTime.UtcNow;
         }
+        else if (evt.EventType == "WORLD_FOOTING" && evt.Data?.StartsWith("phase=road|", StringComparison.Ordinal) == true)
+            ObserveRoad(evt.Data, DateTime.UtcNow);   // cb:fold pure reading of one event; the rules of the walks probe it
         else if (evt.EventType == "WORLD_FOOTING" && evt.Data?.StartsWith("phase=shut_in", StringComparison.Ordinal) == true)
             NoteShutIn(DateTime.UtcNow);   // cb:fold pure reading of one event; the hearth rule probes it
+        else if (evt.EventType == "WORLD_FOOTING" && evt.Data?.StartsWith("phase=walk|pocket=1", StringComparison.Ordinal) == true)
+            NotePocket();   // cb:fold as above
         else if (evt.EventType == "WORLD_FOOTING" && Buried(evt.Data))
             _shutIn = (DateTime.UtcNow.AddMinutes(-1), DateTime.UtcNow, Pos, MapId);   // cb:fold as above
         else if (evt.EventType == "CORPSE_RUN" && evt.Data?.StartsWith("phase=body|", StringComparison.Ordinal) == true)
@@ -983,10 +1133,13 @@ public sealed class BotContext
     /// two seconds; orders that change to and fro within a second do not count.</summary>
     internal bool WalksForAnOldOrder(DateTime now)
     {
-        if (!NormalRules || Dead || Goal != Goal.Questing || Pending is not { CommandType: "MOVE_TO" } walk || !walk.Order.IsActive || !GroupOrder.IsActive
+        if (!NormalRules || Dead || Goal != Goal.Questing || Pending is not { CommandType: "MOVE_TO" } walk || !GroupOrder.IsActive
             || walk.Order == GroupOrder || now - GroupOrderSince < TimeSpan.FromSeconds(2)) return false;
         static (int Map, float X, float Y) Where(GroupOrder o) => o.Objective.IsActive ? (o.Objective.Map, o.Objective.X, o.Objective.Y) : (o.TargetPos.Map, o.TargetPos.X, o.TargetPos.Y);
-        var (was, wants) = (Where(walk.Order), Where(GroupOrder));
+        // Planned before the party was there: after a start of the web app Vanishdruid set out alone for a hand-in 7,100 yards away, and the four ran after them (main world,
+        // Dec 31, 2026, 13:56 to 14:02, FAULTS 338).
+        if (!walk.Order.IsActive && Target is not { }) return false;
+        var (was, wants) = (walk.Order.IsActive ? Where(walk.Order) : (Target!.Value.Map, Target.Value.X, Target.Value.Y), Where(GroupOrder));
         if (wants is (_, 0, 0) || was is (_, 0, 0)) return false;     // an order without a place (training)
         // In a dungeon forty yards are the next pack: four walked on to where the tank had stood before the fight, 36 yards from it, and the five
         // who stood there killed them all (Ragefire Chasm, Dec 28, 2026, 13:47).
@@ -999,10 +1152,32 @@ public sealed class BotContext
     // coordinator changes the structural order. This prevents both a hot
     // MOVE_TO retry loop and the former uncapped teleport-to-destination escape.
     public GroupOrder? NoPathQuarantinedOrder { get; set; }
+    /// <summary>On a ship or in the tram, or waiting there for the others of the party: until then nobody plans anything for it (ship_* of the Core, every 20 s).</summary>
+    internal DateTime RidingUntil { get; private set; }
+    /// <summary>When its journey was last known to lead over a ship or the tram.</summary>
+    internal DateTime RideUtc { get; private set; }
+    /// <summary>What fell to us in a dungeon since the party last looked: a dead boss need not be visited (FAULTS 200).</summary>
+    internal System.Collections.Concurrent.ConcurrentQueue<int> DungeonKills { get; } = new();
+
+    internal void ObserveRide(string? data, DateTime now)
+    {
+        string phase = Field(data, "phase");
+        RideUtc = now;
+        RidingUntil = phase switch
+        {
+            "ship_way" or "ship_tram_way" => now,                                        // still on foot, the party walks as always
+            "ship_ashore" or "ship_tram_out" or "ship_given_up" => now.AddSeconds(8),    // its next state shows the other shore
+            _ => now.AddMinutes(1)
+        };
+    }
     /// <summary>A member of a party looked for the whole road and there is none on foot: where to, and when (NO_WAY of the Core).</summary>
     internal (float X, float Y, DateTime Utc)? NoWayTo { get; set; }
     /// <summary>The same for a way that leads past something far too strong (PATH_UNSAFE).</summary>
     internal (float X, float Y, DateTime Utc)? DeadlyWayTo { get; set; }
+    /// <summary>The same when that something stands at the place itself: no other road and no other hour helps.</summary>
+    internal (float X, float Y, DateTime Utc)? DeadlyPlace { get; set; }
+    /// <summary>There is no way because the ground at that place is shut off from all the rest: another place of the same quest may be open.</summary>
+    internal (float X, float Y, DateTime Utc)? ShutPlace { get; set; }
     public Vec4? NoPathQuarantinedDest { get; set; }
     public DateTime NoPathQuarantinedUtc { get; set; }
 
@@ -1054,6 +1229,57 @@ public sealed class BotContext
     public double TimeInStepSec => (DateTime.UtcNow - StepSinceUtc).TotalSeconds;
     public double TimeSinceProgressSec => (DateTime.UtcNow - LastProgressUtc).TotalSeconds;
     public float DistToTarget => Target.HasValue ? Pos.Dist2D(Target.Value.Pos) : -1f;
+
+    private (Vec4 To, float Nearest)? _walk;
+    /// <summary>A walk is ordered: from how far. The same place again goes on with what was reached.</summary>
+    internal void WalkBegins(Vec4 to)
+    {
+        if (_walk is { } w && w.To.Map == to.Map && w.To.Pos.Dist2D(to.Pos) <= 30f && Pos.Dist2D(to.Pos) <= w.Nearest + 50f) return;   // cb:fold the same walk again
+        _walk = (to, Pos.Dist2D(to.Pos));
+    }
+
+    /// <summary>The time of a walk is up. True if it came nearer than ever by fifty yards since it was asked last: then it only takes long.</summary>
+    internal bool WalkCameNearer()
+    {
+        if (_walk is not { } w || w.To.Map != MapId) return false;
+        float left = Pos.Dist2D(w.To.Pos);
+        bool straight = left <= w.Nearest - 50f, byRoad = RoadCameNearer(w.To.Pos.X, w.To.Pos.Y, DateTime.UtcNow);
+        if (!straight && !byRoad) return false;
+        CircuitTrace.Hit(Guid, "walk: took long but came nearer, going on", left);
+        _walk = (w.To, Math.Min(left, w.Nearest));
+        return true;
+    }
+
+    /// <summary>How much road is left, as the server says twice a minute. As the crow flies nobody comes nearer who has to go round a mountain: from the Barrens to Thunder Bluff
+    /// the road leads 1,900 yards away first; 84 quests and 39 ways to merchants and trainers of the twenty ended that way after eight minutes in six and a half hours
+    /// (main world, Dec 30, 2026, FAULTS 270).</summary>
+    private (float X, float Y, int Map, float Left, DateTime Utc, float Asked)? _road;
+    internal void ObserveRoad(string? data, DateTime now)
+    {
+        if (!NormalRules || Reading(data, "left=") is not { } left || Reading(data, "dest_x=") is not { } x || Reading(data, "dest_y=") is not { } y) return;
+        bool same = _road is { } r && r.Map == MapId && Math.Abs(r.X - x) < 40f && Math.Abs(r.Y - y) < 40f && now - r.Utc < TimeSpan.FromMinutes(5);
+        _road = (x, y, MapId, left, now, same ? _road!.Value.Asked : left);
+    }
+    private static float? Reading(string? data, string key)
+    {
+        int at = data?.IndexOf(key, StringComparison.Ordinal) ?? -1;
+        if (at < 0) return null;
+        int from = at + key.Length, end = data!.IndexOf('|', from);
+        return float.TryParse(data.AsSpan(from, (end < 0 ? data.Length : end) - from), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float v) ? v : null;
+    }
+
+    /// <summary>Yards of road still before us on the way to this place, null = not told lately.</summary>
+    internal float? RoadTo(float x, float y, DateTime now)
+        => _road is { } r && r.Map == MapId && now - r.Utc < TimeSpan.FromMinutes(2) && Math.Abs(r.X - x) < 40f && Math.Abs(r.Y - y) < 40f ? r.Left : null;
+
+    /// <summary>True if fifty yards of the road were made since it was asked last.</summary>
+    internal bool RoadCameNearer(float x, float y, DateTime now)
+    {
+        if (RoadTo(x, y, now) is not { } left || left > _road!.Value.Asked - 50f) return false;
+        CircuitTrace.Hit(Guid, "walk: the road gets shorter, going on", left);
+        _road = _road.Value with { Asked = left };
+        return true;
+    }
 
     /// <summary>Switch the high-level goal, resetting step + timers. Scratch is the brain's to swap.</summary>
     public void SetGoal(Goal goal, string step)
@@ -1127,10 +1353,14 @@ public sealed class BotContext
             Identity.At = NormalRules ? (snap.MapId, snap.X, snap.Y) : null;
         }
         if (NormalRules && snap.TrainCost >= 0 && Identity is { } pupil)
-            pupil.HasUnlearnedSpells = snap.TrainCost > 0 && snap.Copper >= snap.TrainCost;
+        {
+            pupil.HasUnlearnedSpells = snap.TrainCost > 0 && snap.Copper >= snap.TrainCost + SmithFirst((int)snap.Durability, snap.Level);
+            pupil.PupilSinceUtc = pupil.HasUnlearnedSpells ? pupil.PupilSinceUtc ?? DateTime.UtcNow : null;
+        }
         PetDiet = snap.PetDiet;
         ReadHome(snap.Home);
         InCombat = snap.InCombat;
+        NoteStay(DateTime.UtcNow);
         Dead = snap.IsDead;
         InPlayerParty = snap.InPlayerParty;
         Possessed = snap.Possessed;

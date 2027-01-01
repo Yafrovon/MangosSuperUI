@@ -15,6 +15,8 @@ public sealed class DungeonBook
     public static readonly DungeonEntry[] All =
     [
         new(389, "Ragefire Chasm", 13, 18, "Horde", [11517, 11520, 11518, 11519]),
+        // The first three open their doors when they die; the iron door before the ship still needs gunpowder and the cannon (dungeons/DESIGN.md).
+        new(36, "The Deadmines", 17, 24, "Alliance", [644, 642, 1763, 646, 647, 639]),
     ];
 
     private readonly ConnectionFactory _db;
@@ -110,6 +112,8 @@ public sealed class DungeonVisit
     public int Steps { get; set; }
     public int Pulls { get; set; }
     public HashSet<int> Down { get; } = new();
+    /// <summary>Which of Bosses (by place in the list) are dead.</summary>
+    public HashSet<int> Slain { get; } = new();
     /// <summary>How it ended. The visit itself lasts until everybody is outside again.</summary>
     public string? Over { get; set; }
     public bool Told { get; set; }
@@ -122,6 +126,9 @@ public sealed class DungeonVisit
     public DateTime FoughtUtc { get; set; }
     public DateTime? BackUtc { get; set; }
 
+    /// <summary>The tank wanted to pull and somebody could not see it: until then the others come right up to it.</summary>
+    public DateTime? ApartUtc { get; set; }
+
     internal static readonly TimeSpan KeptFor = TimeSpan.FromHours(6);
 
     public const string CreateTableSql = @"
@@ -132,10 +139,10 @@ public sealed class DungeonVisit
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
 
     public sealed record Page(int Map, int Outside, int Tank, int Next, int Deaths, int Wipes, int Steps, int Pulls, List<int> Down, DateTime StartedUtc,
-        string? Over, bool Told, bool AtExit, bool Unknown, DateTime SavedUtc);
+        string? Over, bool Told, bool AtExit, bool Unknown, DateTime SavedUtc, List<int>? Slain = null);
 
     /// <summary>What has to be written down; the same text as long as nothing has happened.</summary>
-    public Page Note(DateTime now) => new(Entry.Map, Door.Map, TankGuid, Next, Deaths, Wipes, Steps, Pulls, Down.OrderBy(g => g).ToList(), StartedUtc, Over, Told, AtExit, Unknown, now);
+    public Page Note(DateTime now) => new(Entry.Map, Door.Map, TankGuid, Next, Deaths, Wipes, Steps, Pulls, Down.OrderBy(g => g).ToList(), StartedUtc, Over, Told, AtExit, Unknown, now, Slain.OrderBy(i => i).ToList());
 
     public static string Write(Page page) => JsonSerializer.Serialize(page);
 
@@ -145,5 +152,7 @@ public sealed class DungeonVisit
         (Over, Told, AtExit, Unknown, StartedUtc) = (p.Over, p.Told, p.AtExit, p.Unknown, p.StartedUtc.ToUniversalTime());
         Down.Clear();
         foreach (int g in p.Down ?? new()) Down.Add(g);
+        Slain.Clear();
+        foreach (int i in p.Slain ?? new()) Slain.Add(i);
     }
 }

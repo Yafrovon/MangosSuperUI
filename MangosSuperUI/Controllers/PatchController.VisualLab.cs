@@ -28,7 +28,7 @@ public partial class PatchController
     // ═══════════════════════════════════════════════════════════════
 
     [HttpGet]
-    public IActionResult VisualLab() => View("VisualLab");
+    public IActionResult VisualLab() => RedirectToAction("Index", "SpellCompleter"); // page retired 2026-12-30
 
     // ═══════════════════════════════════════════════════════════════
     // VISUAL PREVIEW — Full emitter + texture JSON for Three.js

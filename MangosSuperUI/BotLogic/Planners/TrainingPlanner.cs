@@ -79,6 +79,17 @@ public sealed class TrainingPlanner : IBotPlanner
                 return GiveUp(ctx, $"teleport:{f.Reason}");   // couldn't hop to the trainer
             }
 
+            // The whole way was searched and there is none: Rendblade was sent to Moonglade 55 times in seven hours and never asked the next one (main world, Dec 30, 2026, FAULTS 272).
+            if (t != null && id != null && ctx.NormalRules && ctx.Step == "to_trainer" && f is { CommandType: "MOVE_TO", Reason: "no_way" })
+            {
+                CircuitTrace.Hit(ctx.Guid, "train: no way to this trainer, asking the next", t.TrainerEntry);
+                id.TrainersBeyondReach.Add(t.TrainerEntry);
+                _log.LogInformation("[TRAIN] {Name} has no way to trainer {Entry}, looks for another", ctx.Name, t.TrainerEntry);
+                ctx.Train = null;
+                ctx.SetStep("start");
+                return PlanNext(ctx, snap);
+            }
+
             // A no_path on the final approach to the trainer, in the vicinity → teleport the last
             // few yards instead of giving up. The first no_path retries (continuation travel may
             // close it); the second, within reach, teleports.
@@ -108,6 +119,13 @@ public sealed class TrainingPlanner : IBotPlanner
                         return RouteToTrainer(t);   // one more chance to path closer
                                                     // TpDecision.GiveUp → fall through (NPC genuinely far — not a final-approach pocket)
                 }
+            }
+
+            // Nineteen ways to a trainer ended after eight minutes in one night (FAULTS 270). Whoever comes nearer goes on, as on the way to a merchant.
+            if (t != null && ctx.NormalRules && ctx.Step == "to_trainer" && f is { CommandType: "MOVE_TO", Reason: "deadline" } && ctx.WalkCameNearer())
+            {
+                CircuitTrace.Hit(ctx.Guid, "train: walk took long but came nearer, going on", t.TrainerEntry);
+                return RouteToTrainer(t);
             }
 
             CircuitTrace.Hit(ctx.Guid, "train: unhandled failure -> give up trip");
@@ -148,7 +166,8 @@ public sealed class TrainingPlanner : IBotPlanner
                 { CircuitTrace.Hit(ctx.Guid, "train: no identity/loader -> give up"); return GiveUp(ctx, "no-loader"); }
 
             var trainer = _trainers.GetNearestTrainer(id.ClassId, ctx.MapId, ctx.Pos.X, ctx.Pos.Y, beyondReach: id.TrainersBeyondReach, level: ctx.NormalRules ? ctx.Level : 0,
-                playerGroups: ctx.NormalRules ? BotIdentity.PlayerGroupMask(id.Race) : 0);
+                playerGroups: ctx.NormalRules ? BotIdentity.PlayerGroupMask(id.Race) : 0,
+                maxDistance: SpellProgressionLoader.SchoolReach(ctx.NormalRules ? id.PupilSinceUtc : null, DateTime.UtcNow));
             if (trainer == null)
                 { CircuitTrace.Hit(ctx.Guid, "train: no trainer in range -> give up"); return GiveUp(ctx, "no-trainer-in-range"); }
 
@@ -185,6 +204,7 @@ public sealed class TrainingPlanner : IBotPlanner
                 {   // cb:fold flag clear, outcome carried by the ack probe
                     id.HasUnlearnedSpells = false;
                     id.TicksSinceLastTrained = 0;
+                    id.TaughtAtLevel = ctx.Level;
                 }
                 // If we teleported into a final-approach pocket, return to the anchor BEFORE finishing
                 // — the bot's next goal would otherwise try to MOVE_TO out of the same pocket and no_path.

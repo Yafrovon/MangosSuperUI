@@ -57,6 +57,30 @@ public sealed class GoalSelector
         _log = log;
     }
 
+    /// <summary>How long the hunt has brought nothing. A lock counts from its own beginning: Haldbeard's was released after 14 seconds because the last kill
+    /// lay before the death, and the walk to another ground ended 45 yards from the body, where the same murlocs killed twice more (Dec 28, 2026,
+    /// 23:17, FAULTS 172).</summary>
+    internal static double LockIdleSeconds(BotContext ctx, DateTime now)
+        => (now - (ctx.NormalRules && ctx.Identity is { } id && id.GrindLockSince > ctx.LastKillUtc ? id.GrindLockSince : ctx.LastKillUtc)).TotalSeconds;
+
+    /// <summary>Is it time to ask whether a quest is worth more than this hunt? Not on the way to the hunting ground: nobody kills much there, and the walk has an end of its own (FAULTS 273).</summary>
+    internal static bool MayBreakOff(BotContext ctx, DateTime now)
+        => ctx.Identity is { } id && !(id.GrindLockReleaseCooldownUntil is DateTime until && now < until) && LockIdleSeconds(ctx, now) > UnproductiveGrindLockSec
+           && !(ctx.NormalRules && id.GrindRelocateMoveIssued && ctx.Pending is { CommandType: "MOVE_TO" });
+
+    /// <summary>The party was on its way to a merchant a moment ago and only had to gather first. In that very gap Aeramar, bags full, set out alone for other merchants 1,200 and 1,500 yards off,
+    /// three times in ten minutes, and the four went after (main world, Dec 30, 2026, 23:02 to 23:15, FAULTS 319).</summary>
+    /// <remarks>And before it has set out as well: risen with worn gear, the own rule sent each to a smith in the same moment, and the shared trip never came about, because now one was busy. 45 trips
+    /// alone over 500 yards in 24 hours; without its only healer party H had eleven deaths in 25 minutes (main world, Dec 31, 2026, 02:52 to 03:17, FAULTS 323). So: together, unless the
+    /// party has given it up, knows no merchant, or nothing has come of it for eight minutes.</remarks>
+    internal static bool PartyShops(BotContext ctx, DateTime now)
+    {
+        if (!ctx.NormalRules || ctx.Identity is not { IsGrouped: true }) return false;   // cb:fold pure judgement, the caller names the outcome
+        if (ctx.PartyShopsUtc is DateTime last && now - last < TimeSpan.FromMinutes(4)) return true;   // cb:fold as above
+        if (ctx.MayShopAloneUtc is DateTime alone && now - alone < TimeSpan.FromMinutes(5)) return false;   // cb:fold as above
+        return ctx.NeedsShopSinceUtc is not DateTime since || now - since < TimeSpan.FromMinutes(8);
+    }
+
     public Goal Select(BotContext ctx, BotStateSnapshot snap)
     {
         // Dead preempts everything → Maintenance (death recovery) until alive again.
@@ -182,7 +206,8 @@ public sealed class GoalSelector
         // but GroupVendor was NOT stamped this tick (e.g. no vendor reachable from the anchor, so the
         // coordinator fell through to questing): there the solo peel is the intended backstop the
         // coordinator's own fall-through promises, so a genuinely broke-gear member is never stranded.
-        bool groupHandlingVendor = ctx.GroupOrder.Phase == GroupPhase.GroupVendor;
+        ctx.NeedsShopSinceUtc = ctx.RepairDueBelow(DurabilityVendorThreshold) || ctx.FreeSlots <= 0 ? ctx.NeedsShopSinceUtc ?? DateTime.UtcNow : null;
+        bool groupHandlingVendor = ctx.GroupOrder.Phase == GroupPhase.GroupVendor || PartyShops(ctx, DateTime.UtcNow);
         if (!groupHandlingVendor
             && !(ctx.Identity?.VendorCooldownUntil is DateTime vc && DateTime.UtcNow < vc)
             && (ctx.RepairDueBelow(DurabilityVendorThreshold) || ctx.FreeSlots <= 0 || ctx.SupplyTripDue(DateTime.UtcNow)))
@@ -227,7 +252,8 @@ public sealed class GoalSelector
         // bot this only fires when groupTrainWindow just let it through — a solo bot is unrestricted.
         if (ctx.Identity is { HasUnlearnedSpells: true } tid
             && !(tid.TrainCooldownUntil is DateTime tcd && DateTime.UtcNow < tcd)
-            && ctx.Copper >= TrainGoldFloor)
+            && ctx.Copper >= TrainGoldFloor
+            && (groupTrainWindow || !ctx.AwaitsTheParty(DateTime.UtcNow)))
         {
             ctx.GoalReason = "train";
             CircuitTrace.Hit(ctx.Guid, "goal: training trigger (unlearned spells)");
@@ -243,6 +269,14 @@ public sealed class GoalSelector
             ctx.GoalReason = $"wedge-backoff {(int)Math.Ceiling((wb - DateTime.UtcNow).TotalSeconds)}s";
             CircuitTrace.HitNote(ctx.Guid, "goal: wedge backoff park", ctx.GoalReason);
             return Goal.Idle;
+        }
+
+        // Over the sea to another land: nothing here is worth turning back for (FAULTS 198). Repairs, lessons and the dead come first, as above.
+        if (ctx.NormalRules && ctx.Identity?.Overseas is { } sea && DateTime.UtcNow < sea.Until)
+        {
+            ctx.GoalReason = $"over the sea to map {sea.To.Map}";
+            CircuitTrace.HitNote(ctx.Guid, "goal: over the sea", ctx.GoalReason);
+            return Goal.Grinding;
         }
 
         // Grind-lock: questing has shelved its way out of all in-reach content (everything
@@ -261,9 +295,15 @@ public sealed class GoalSelector
             CircuitTrace.Hit(ctx.Guid, "goal: grind-lock window active");
             var glId = ctx.Identity;
             bool released = false;
-            if (glId != null && _quests.IsLoaded
-                && !(glId.GrindLockReleaseCooldownUntil is DateTime glrc && DateTime.UtcNow < glrc)
-                && (DateTime.UtcNow - ctx.LastKillUtc).TotalSeconds > UnproductiveGrindLockSec)
+            if (ctx.NormalRules && glId.NearNow(new Vec4(ctx.Pos.X, ctx.Pos.Y, ctx.Pos.Z, ctx.MapId)) is { Count: > 0 } near)
+            {
+                // Refused again from here it is aside for good, so this happens once for each (FAULTS 288).
+                CircuitTrace.Hit(ctx.Guid, "goal: the hunt ends, what was put aside for its way is near", near[0]);
+                glId.GrindLockUntil = null;
+                _log.LogInformation("[GOAL] {Name} hunts no longer, the place of [{Ids}] is near now", ctx.Name, string.Join(",", near));
+                released = true;
+            }
+            else if (glId != null && _quests.IsLoaded && MayBreakOff(ctx, DateTime.UtcNow))
             {
                 CircuitTrace.Hit(ctx.Guid, "goal: unproductive grind-lock, release check", (DateTime.UtcNow - ctx.LastKillUtc).TotalSeconds);
                 glId.PruneExpiredDeferrals();
@@ -278,6 +318,7 @@ public sealed class GoalSelector
                 {
                     CircuitTrace.Hit(ctx.Guid, "goal: grind-lock released early (quest workable)", glTier);
                     glId.GrindLockUntil = null;
+                    glId.GrindLockFreedUtc = DateTime.UtcNow;
                     glId.GrindLockReleaseCooldownUntil = DateTime.UtcNow.AddSeconds(GrindLockReleaseRetrySec);
                     _log.LogInformation("[GOAL] {Name} grind-lock released early — unproductive ({S:F0}s no kill) and a quest is workable again (reach t{T})",
                         ctx.Name, (DateTime.UtcNow - ctx.LastKillUtc).TotalSeconds, glTier);

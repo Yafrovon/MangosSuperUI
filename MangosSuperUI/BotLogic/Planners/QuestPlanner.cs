@@ -78,6 +78,8 @@ public sealed class QuestPlanner : IBotPlanner
     private const float GroupGrindConvergeYards = 70f;     // farther than this ON A NEW ORDER -> converge first (radius + slack, so a
                                                            // patrolling member at the leash edge is never yanked into a re-converge)
     private const float GroupGrindArriveYards = 15f;       // converge is done -> arm the grind
+    internal const float GroupStrayYards = 25f;
+    internal static readonly TimeSpan ConvergeAgain = TimeSpan.FromSeconds(8);
     private const float GroupDefendArriveYards = 12f;      // stand tight on the corpse / rez / healer
     private const float GroupVendorCounterYards = 5f;
     private const int GroupVendorRepairBelowDurability = 70;   // == MaintenancePlanner.RepairRequiredBelowDurability — below this a member still owes a repair even after selling
@@ -133,7 +135,9 @@ public sealed class QuestPlanner : IBotPlanner
     // The same evening, solo at 4 and 5: single opponents three levels above were five of 14 deaths. +2 below ten, +3 after.
     private const int TooStrongMinutes = 15;
     // No way there on foot: over the sea or behind the mountains. A quarter of an hour changes nothing about that (FAULTS 135).
-    internal static int ShelfMinutes(string reason) => reason == "no_way" ? 60 : TooStrongMinutes;
+    // Those at the place itself are still there in a quarter of an hour: a party of 19 walked twenty minutes to a statue among shadowhides of 26 (main world, Dec 30,
+    // 2026, 00:16, FAULTS 261). In two hours we are a level or two further.
+    internal static int ShelfMinutes(string reason) => reason == "no_way" ? 60 : reason == "too_strong_there" ? 120 : TooStrongMinutes;
     internal static int RedMarginAt(int botLevel) => botLevel <= 9 ? 2 : 3;   // newly-acquire only quests whose level <= botLevel + this
 
     // -- Drift rail (2026-07-06, the continental-drift governor's C# half) --
@@ -230,6 +234,7 @@ public sealed class QuestPlanner : IBotPlanner
                         CircuitTrace.Hit(ctx.Guid, "quest: obj_sync awaiting fresh STATE", ctx.TimeInStepSec);
                         return StepResult.Wait();
                     }
+                    if (StaysAWhile(ctx, q) is { } stay) return stay;   // cb:fold probed inside
                     q.Active = null;      // fresh counts -> derive the next objective
                     break;
                 }
@@ -310,6 +315,11 @@ public sealed class QuestPlanner : IBotPlanner
                 ctx.ClearObjective();
                 ctx.SetStep("obj_sync");
                 return StepResult.Wait();   // wait for the next STATE (obj_sync re-derives on fresh counts) — pull retired
+            case "staying":
+                CircuitTrace.Hit(ctx.Guid, "quest: stayed long enough, on to the next");
+                ctx.ClearObjective();
+                ctx.SetStep("obj_sync");
+                return StepResult.Wait();
             case "to_turnin":
                 CircuitTrace.Hit(ctx.Guid, "quest: to_turnin travel ack");
                 // Same proximity gate as to_giver: a stale/duplicate travel ack must not fire the turn-in
@@ -491,6 +501,12 @@ public sealed class QuestPlanner : IBotPlanner
     // ========================================================================
     private StepResult Derive(BotContext ctx, QuestScratch q)
     {
+        var next = DeriveNext(ctx, q);
+        return HuntsOn(ctx, q, next) ?? next;
+    }
+
+    private StepResult DeriveNext(BotContext ctx, QuestScratch q)
+    {
         const int MaxDerivePasses = 16;   // legit reprocess is <= BatchCap overflow give-ups + 1 gather; 16 = headroom
         // Solo held-objective hygiene (Held-Objective build §2, solo extension): every fresh derive starts
         // with NO held objective; only an objective leg issued below (re)stamps it. So Held mirrors exactly
@@ -527,6 +543,8 @@ public sealed class QuestPlanner : IBotPlanner
             // accept (the idempotent C++ ack just rubber-stamps it -- the trip is pure wasted travel, hit
             // on every level-up / Training bounce when BuildBatch resumed off a pre-QUERY snapshot).
             ReconcileAcceptedFromLog(ctx, q);
+
+            DropLeftBehind(ctx, q);
 
             // -- 1. ACCEPT phase -- visit unaccepted givers nearest-first --
             var toAccept = q.Batch.Where(b => !b.Accepted && !b.Failed && b.Node.Giver != null).ToList();
@@ -663,6 +681,7 @@ public sealed class QuestPlanner : IBotPlanner
                                            && b.Node.HasKillObjectives
                                            && !IsComplete(ctx, b)
                                            && !HasUnmet(ctx, b)
+                                           && !PlaceMissing(ctx, b)
                                            && !HasUnmetCast(ctx, b)).ToList();   // a pending cast is NOT a stale-count grind -- the CAST phase owns it (never overflow-grind a heal target)
             if (stuck.Count > 0)
             {
@@ -732,11 +751,22 @@ public sealed class QuestPlanner : IBotPlanner
             if (complete.Count > 0)
             {
                 CircuitTrace.Hit(ctx.Guid, "quest: turn-in phase", complete.Count);
-                var bq = Nearest(ctx, complete, b => { var l = TurnInNpc(b); return (l.X, l.Y, l.Map); });
+                // A goal still in this neighbourhood is finished first; one further off does not hold up a reward that pays for its way.
+                var paying = HandInThatPays(ctx, complete);
+                if (paying != null && nearMiss is { } close && GoalFirst(ctx, close.Quest.QuestId, Dist2(ctx.Pos.X, ctx.Pos.Y, close.Leg.X, close.Leg.Y),
+                        Dist2(ctx.Pos.X, ctx.Pos.Y, TurnInNpc(paying).X, TurnInNpc(paying).Y))) paying = null;   // cb:fold the goal goes first
+                var bq = paying ?? Nearest(ctx, complete, b => { var l = TurnInNpc(b); return (l.X, l.Y, l.Map); });
                 if (bq != null)
                 {
                     CircuitTrace.Hit(ctx.Guid, "quest: turn-in target chosen", bq.QuestId);
                     var npc = TurnInNpc(bq);
+                    float toEnder = Dist2(ctx.Pos.X, ctx.Pos.Y, npc.X, npc.Y);
+                    if (deed is { } sooner && DeedFirst(ctx, sooner.Quest.QuestId, sooner.Dist, toEnder, paying != null, nearMiss is { } goal ? Dist2(ctx.Pos.X, ctx.Pos.Y, goal.Leg.X, goal.Leg.Y) : null))
+                    {
+                        CircuitTrace.Hit(ctx.Guid, "quest: hand-in yields to a deed near by", sooner.Quest.QuestId);
+                        _logger.LogInformation("[QUEST] {Name} hand-in [{TurnId}] {D:F0} yd off waits for the deed of [{Id}], {O:F0} yd", ctx.Name, bq.QuestId, toEnder, sooner.Quest.QuestId, sooner.Dist);
+                        return DispatchDeed(ctx, q, sooner);
+                    }
 
                     // YIELD CHECK: a turn-in does not jump the queue ahead of an unfinished objective
                     // that is genuinely closer. Phase 2 only dispatches an unmet leg within BatchRadius
@@ -748,7 +778,14 @@ public sealed class QuestPlanner : IBotPlanner
                     // turn-in (by more than TurnInYieldSlackYards), work it now instead — this is a
                     // direct distance comparison between two real options, not a hub-radius gate, so no
                     // cap applies here.
-                    if (nearMiss != null)
+                    if (paying != null)
+                    {
+                        CircuitTrace.Hit(ctx.Guid, "quest: a hand-in that pays for its way", bq.QuestId);
+                        if (nearMiss is { } later)
+                            _logger.LogInformation("[QUEST] {Name} hands in [{TurnId}] first, {D:F0} yd, before the goal of [{ObjId}] {O:F0} yd off",
+                                ctx.Name, bq.QuestId, Dist2(ctx.Pos.X, ctx.Pos.Y, npc.X, npc.Y), later.Quest.QuestId, Dist2(ctx.Pos.X, ctx.Pos.Y, later.Leg.X, later.Leg.Y));
+                    }
+                    else if (nearMiss != null)
                     {
                         CircuitTrace.Hit(ctx.Guid, "quest: yield check vs near-miss objective");
                         float turnInD = Dist2(ctx.Pos.X, ctx.Pos.Y, npc.X, npc.Y);
@@ -888,6 +925,7 @@ public sealed class QuestPlanner : IBotPlanner
             {
                 CircuitTrace.Hit(ctx.Guid, "quest: exhausted with deferrals, grind-lock stamped", lockId.DeferredQuestIds.Count);
                 lockId.GrindLockUntil = DateTime.UtcNow.AddMinutes(GrindLockMinutes);
+                if (lockId.FreedForNothing(DateTime.UtcNow)) CircuitTrace.Hit(ctx.Guid, "quest: the hunt was broken off for nothing, not again in this lock");   // cb:fold as before otherwise
                 _logger.LogInformation("[QUEST] {Name} batch exhausted with {N} deferred — grind-lock {Min}min (commit to leveling)",
                     ctx.Name, lockId.DeferredQuestIds.Count, GrindLockMinutes);
             }
@@ -911,9 +949,32 @@ public sealed class QuestPlanner : IBotPlanner
         ctx.Failure = null;
         var q = ctx.Quest;
         var active = q?.Active;
+        if (ctx.Step == "staying") ctx.NoStayBefore = DateTime.UtcNow + TimeSpan.FromMinutes(5);   // cb:fold nothing left here, the next line carries on
         if (q == null || active == null) { CircuitTrace.Hit(ctx.Guid, "quest: recover - no active leg, re-derive"); return StepResult.Wait(); }   // unknown leg -> re-derive next tick
 
+        // The giver walks a round, and the Core has just said where: we go there, three times at most (FAULTS 327).
+        if (ctx.NormalRules && f is { CommandType: "QUEST_INTERACT", NpcAt: { } seen } && (ctx.Step == "turnin" ? TurnInNpc(active) : active.Node.Giver) is { } gone && ctx.GoesAfter(gone.NpcEntry, DateTime.UtcNow))
+        {
+            CircuitTrace.Hit(ctx.Guid, "quest: recover - the giver walks a round, after them", gone.NpcEntry);
+            _logger.LogInformation("[QUEST] {Name} goes after {Npc} for [{Id}], at ({X:F0},{Y:F0})", ctx.Name, gone.NpcEntry, active.QuestId, seen.X, seen.Y);
+            ctx.SetStep(ctx.Step == "turnin" ? "to_turnin" : "to_giver");
+            return MoveTo(gone);
+        }
+
         bool lastLeg = ctx.DistToTarget >= 0 && ctx.DistToTarget < ForceRadius;
+
+        // Eight minutes were the end of every walk, of 1,200 yards as of 6,000: of 169 trips to hand something in 36 broke off like that, and half an hour later the same
+        // way began anew (main world, Dec 29, 2026, 20:29 to 00:22, FAULTS 260). Whoever comes nearer goes on, as on the way to a merchant.
+        if (ctx.NormalRules && f is { CommandType: "MOVE_TO", Reason: "deadline" } && ctx.WalkCameNearer())
+        {
+            _logger.LogInformation("[QUEST] {Name} walk of [{Id}] took long but came nearer, {Left:F0} yd left, goes on ({Step})", ctx.Name, active.QuestId, ctx.DistToTarget, ctx.Step);
+            if (ctx.Step == "to_turnin") { CircuitTrace.Hit(ctx.Guid, "quest: recover - on to the ender", active.QuestId); return MoveTo(TurnInNpc(active)); }
+            if (ctx.Step == "to_giver" && active.Node.Giver is { } giver) { CircuitTrace.Hit(ctx.Guid, "quest: recover - on to the giver", active.QuestId); return MoveTo(giver); }
+            q.Active = null;            // an objective or a deed: chosen anew from here, nothing is put aside
+            ctx.ClearObjective();
+            ctx.SetStep("plan");
+            return StepResult.Wait();
+        }
 
         // [FINDING_017 follow-up] fleet-wide no-path memory: one bot's honest no_path
         // teaches every other bot to skip the same pocket for a while (TTL'd; consumed
@@ -939,6 +1000,23 @@ public sealed class QuestPlanner : IBotPlanner
             }
         }
 
+        // The place is shut off, not the quest: eight of the ten where the ectoplasms of 1491 live lie behind a hole in the ground of that cave, and party H was sent to one of the eight
+        // each time, the quest put aside for an hour after each (main world, Dec 30, 2026, FAULTS 271). That place is out for all, the next one is asked at once.
+        if (ctx.NormalRules && ctx.Step == "to_objective" && f is { CommandType: "MOVE_TO", Reason: "no_way", Shut: true, Dest: { } shut })
+        {
+            _safety.RecordNoPathDest(shut.Map, shut.X, shut.Y);
+            if (ctx.Target is { } asked && asked.Map == shut.Map && asked.Pos.Dist2D(shut.Pos) < 40f) _safety.RecordNoPathDest(asked.Map, asked.X, asked.Y);   // cb:fold the place as we know it, beside the one walked to
+            if (UnmetLegs(ctx, active).Any())
+            {
+                CircuitTrace.Hit(ctx.Guid, "quest: recover - that place is shut off, another one of the same quest", active.QuestId);
+                _logger.LogInformation("[QUEST] {Name} [{Id}] ({X:F0},{Y:F0}) is shut off, looks for another place", ctx.Name, active.QuestId, shut.X, shut.Y);
+                q.Active = null;
+                ctx.ClearObjective();
+                ctx.SetStep("plan");
+                return StepResult.Wait();
+            }
+        }
+
         // no_path on the LAST LEG to a giver/turn-in = a WMO-interior NPC the navmesh
         // can't reach. force_* bypasses proximity (300 yd, all eligibility gates intact).
         if (f.Reason == "no_path" && lastLeg && !active.ForceMode
@@ -957,7 +1035,7 @@ public sealed class QuestPlanner : IBotPlanner
         if (f.Reason == "path_unsafe")
         {
             CircuitTrace.Hit(ctx.Guid, "quest: recover - path_unsafe route", active.QuestId);
-            if (f.Dest.HasValue)
+            if (f.Dest.HasValue && !ctx.NormalRules)   // the danger stands beside the road, not where the road leads: Goldshire was "blocked until level 22" (FAULTS 252)
             {
                 CircuitTrace.Hit(ctx.Guid, "quest: recover - blacklist unsafe dest");
                 ctx.Identity?.AddPathBlacklist(f.Dest.Value.X, f.Dest.Value.Y, f.DangerLevel);
@@ -978,8 +1056,8 @@ public sealed class QuestPlanner : IBotPlanner
                 // re-walks the blacklisted route, re-fails — the path_unsafe churn flood.
                 ctx.Identity?.DeferQuestUntilLevel(active.QuestId, f.DangerLevel, SafetyMargin);
                 active.Failed = true;   // carried in the log; resume skips it while deferred
-                _logger.LogInformation("[QUEST] {Name} shelving [{Id}] (path_unsafe, deferred to lvl {Lvl}, kept accepted)",
-                    ctx.Name, active.QuestId, Math.Max(1, f.DangerLevel - SafetyMargin));
+                _logger.LogInformation("[QUEST] {Name} shelving [{Id}] (path_unsafe, {Rest}, kept accepted)", ctx.Name, active.QuestId,
+                    ctx.NormalRules ? $"{(int)BotIdentity.RefusedWayFor.TotalMinutes}min" : $"deferred to lvl {Math.Max(1, f.DangerLevel - SafetyMargin)}");
             }
             q.Active = null;
             ctx.SetStep("plan");      // clear the stale leg so next tick derives, never re-fires a sync QUERY
@@ -1006,8 +1084,22 @@ public sealed class QuestPlanner : IBotPlanner
         // entry=K vs C++ echo entry=0 → spurious re-issue). Derive re-stamps Held when the objective resumes.
         // Not where it fell lately: that one kill passes the guard against crowds. Discadin (15) was sent at the same Scarlet monks a third time after its
         // quest there had been shelved for two deaths (Dec 28, 2026, 21:18, FAULTS 166). Something else first, as below.
+        // Hunted out: the next place where they live, not the same one again (FAULTS 320).
+        if (f.Reason == "no_target" && ctx.NormalRules && f is { Prey: > 0, Dest: { } emptied } && ctx.Identity is { } hunter)
+        {
+            hunter.NoteHuntedOut(f.Prey, emptied.Map, emptied.X, emptied.Y, DateTime.UtcNow);
+            if (AnotherSpot(hunter, active.Node, ctx.MapId, ctx.Pos.X, ctx.Pos.Y, f.Prey))
+            {
+                CircuitTrace.Hit(ctx.Guid, "quest: recover - hunted out here, on to the next place", f.Prey);
+                _logger.LogInformation("[QUEST] {Name} finds nobody of {Prey} left at ({X:F0},{Y:F0}) for [{Id}], on to the next place", ctx.Name, f.Prey, emptied.X, emptied.Y, active.QuestId);
+                ctx.ClearObjective();
+                q.Active = null;
+                ctx.SetStep("plan");
+                return StepResult.Wait();
+            }
+        }
         bool fellHere = ctx.Identity?.FellHere(ctx.MapId, ctx.Pos.X, ctx.Pos.Y, 1) == true;
-        if (f.Reason == "no_target" && !fellHere)
+        if (f.Reason == "no_target" && !fellHere && !NobodyHere(f))
         {
             CircuitTrace.Hit(ctx.Guid, "quest: recover - grind freeze, unstick detour", active.QuestId);
             ctx.ClearObjective();
@@ -1033,14 +1125,48 @@ public sealed class QuestPlanner : IBotPlanner
         // Normal rules (Dec 28, 2026): the prey is there, but more than this one or this party can take now. Something else
         // first; in a quarter of an hour there is a level more, a companion nearer or the crowd gone. No fault of the quest,
         // so the fail streak stays as it is.
-        if (f.Reason == "no_target" || f is { CommandType: "GRIND" or "MOVE_TO", Reason: "too_strong" or "no_way" })
+        if (f.Reason == "no_target" && !NobodyHere(f) || f is { CommandType: "GRIND" or "MOVE_TO", Reason: "too_strong" or "too_strong_there" or "no_way" })
         {
             CircuitTrace.HitNote(ctx.Guid, "quest: recover - prey too strong for now, or no way there", f.Reason);
             ctx.ClearObjective();
-            ctx.Identity?.DeferQuest(active.QuestId, TimeSpan.FromMinutes(ShelfMinutes(f.Reason)));
+            bool here = f.Reason == "too_strong" && ctx.NormalRules && ctx.TheSpotIsAtFault(active.QuestId, DateTime.UtcNow);
+            if (!here && f is { CommandType: "MOVE_TO", Reason: "too_strong", Dest: { } barred } && ctx.Identity is { } walker && walker.CountRefusal(barred))
+            {
+                // Whatever else is carried to the same place rests with it: it would only be refused in its turn.
+                var there = q.Batch.Where(b => b == active || b.Accepted && !b.TurnedIn && IsComplete(ctx, b) && TurnInNpc(b) is var ender && ender.Map == barred.Map
+                    && Dist2(ender.X, ender.Y, barred.X, barred.Y) < BotIdentity.SamePlaceYards).ToList();
+                CircuitTrace.Hit(ctx.Guid, "quest: recover - the way there refused again, rests until the next level", there.Count);
+                foreach (var one in there)
+                {   // cb:fold each of those named above
+                    walker.RestsUntil(one.QuestId, walker.Level + 1);
+                    if (one.Accepted) one.Failed = true; else q.Batch.Remove(one);   // cb:fold as for any other put aside
+                }
+                _logger.LogInformation("[QUEST] {Name} was refused the way to ({X:F0},{Y:F0}) again, [{Ids}] rests until level {L}", ctx.Name, barred.X, barred.Y,
+                    string.Join(",", there.Select(b => b.QuestId)), walker.Level + 1);
+                q.Active = null;
+                ctx.SetStep("plan");
+                return StepResult.Wait();
+            }
+            var rest = here
+                ? TimeSpan.FromMinutes(5) : Rest(ctx, active, ShelfMinutes(f.Reason));   // cb:fold both arms named in the log line below
+            ctx.Identity?.DeferQuest(active.QuestId, rest);
+            if (ctx.NormalRules && f is { CommandType: "MOVE_TO", Reason: "no_way" or "too_strong", Dest: { } closed } && ctx.Identity?.DeferredQuestIds.GetValueOrDefault(active.QuestId) is { } aside)
+                aside.Way = (new Vec4(ctx.Pos.X, ctx.Pos.Y, ctx.Pos.Z, ctx.MapId), closed);   // cb:fold remembered for LiftWhatIsNearNow
             if (active.Accepted) active.Failed = true;   // cb:fold carried or not, the probe above names it
             else q.Batch.Remove(active);
-            _logger.LogInformation("[QUEST] {Name} shelving [{Id}] ({Why}, {Min}min, kept accepted)", ctx.Name, active.QuestId, f.Reason, ShelfMinutes(f.Reason));
+            _logger.LogInformation("[QUEST] {Name} shelving [{Id}] ({Why}, {Min}min, kept accepted)", ctx.Name, active.QuestId, f.Reason, (int)rest.TotalMinutes);
+            q.Active = null;
+            ctx.SetStep("plan");
+            return StepResult.Wait();
+        }
+
+        // A lock above our skill: with the next level again. Xanwolf tried one 54 times in a day (main world, Dec 30, 2026, FAULTS 313).
+        if (f.CommandType == "OPEN_OBJECT" && f.Reason.Contains("locked") && q.Active is { } lockedOne && ctx.Identity is { } opener)
+        {
+            CircuitTrace.Hit(ctx.Guid, "quest: recover - the lock is above our skill, next level", lockedOne.QuestId);
+            _logger.LogInformation("[QUEST] {Name} cannot open the lock for [{Id}] yet, again at level {L}", ctx.Name, lockedOne.QuestId, opener.Level + 1);
+            opener.RestsUntil(lockedOne.QuestId, opener.Level + 1);
+            lockedOne.Failed = true;
             q.Active = null;
             ctx.SetStep("plan");
             return StepResult.Wait();
@@ -1109,10 +1235,11 @@ public sealed class QuestPlanner : IBotPlanner
         if (f.Reason == "requirements_not_met" && !active.Accepted)
         {
             CircuitTrace.Hit(ctx.Guid, "quest: recover - ineligible pick dropped (server-gated)", active.QuestId);
-            ctx.Identity?.DeferQuest(active.QuestId, TimeSpan.FromMinutes(RequirementsRetryMinutes));
+            var again = ctx.NormalRules && ctx.Identity is { } asked ? asked.AskAgainIn(active.QuestId) : TimeSpan.FromMinutes(RequirementsRetryMinutes);
+            ctx.Identity?.DeferQuest(active.QuestId, again);
             ctx.Quest!.Batch.Remove(active);
             _logger.LogInformation("[QUEST] {Name} dropping ineligible pick [{Id}] (requirements_not_met -- server-gated; transient {Min}min, not a durable defer)",
-                ctx.Name, active.QuestId, RequirementsRetryMinutes);
+                ctx.Name, active.QuestId, (int)again.TotalMinutes);
             q.Active = null;
             ctx.SetStep("plan");
             return StepResult.Wait();
@@ -1191,6 +1318,9 @@ public sealed class QuestPlanner : IBotPlanner
         ctx.Quest!.Batch.Remove(bq);
     }
 
+    private TimeSpan Rest(BotContext ctx, BatchQuest bq, int minutes) => ctx.Identity?.RestAfter(bq.QuestId, TimeSpan.FromMinutes(minutes),
+        ctx.QuestLog.GetValueOrDefault(bq.QuestId)?.Gained ?? 0, bq.Accepted && (IsComplete(ctx, bq) || bq.Node.TalkOnly(ctx.NormalRules))) ?? TimeSpan.FromMinutes(minutes);
+
     // R21: durably defer an ACCEPTED quest (escalating) while KEEPING it in the C++ log.
     // Unlike DeferPick it does NOT drop the quest from the log — the kill progress is real
     // and worth preserving — it only shelves it (Failed=true) and stamps a durable deferral
@@ -1214,10 +1344,11 @@ public sealed class QuestPlanner : IBotPlanner
             if (fails >= FailCap(ctx))
             {
                 CircuitTrace.Hit(ctx.Guid, "quest: fail cap hit, durable shelve", fails);
-                id.DeferQuest(bq.QuestId, TimeSpan.FromMinutes(DurableDeferMinutes));
+                var rest = Rest(ctx, bq, DurableDeferMinutes);
+                id.DeferQuest(bq.QuestId, rest);
                 id.QuestFailStreak.Remove(bq.QuestId);
                 _logger.LogInformation("[QUEST] {Name} shelving [{Id}] ({Reason}, durable {Min}min, kept accepted) — {N} fail(s)",
-                    ctx.Name, bq.QuestId, reason, DurableDeferMinutes, fails);
+                    ctx.Name, bq.QuestId, reason, (int)rest.TotalMinutes, fails);
             }
             else
             {
@@ -1249,6 +1380,11 @@ public sealed class QuestPlanner : IBotPlanner
         var id = ctx.Identity;
         if (id == null || !_quests.IsLoaded) { CircuitTrace.Hit(ctx.Guid, "quest: build - no identity or graph"); return; }
         id.PruneExpiredDeferrals();
+        if (ctx.NormalRules && id.LiftWhatIsNearNow(new Vec4(ctx.Pos.X, ctx.Pos.Y, ctx.Pos.Z, ctx.MapId)) is { Count: > 0 } lifted)
+        {
+            CircuitTrace.Hit(ctx.Guid, "quest: put aside for its way, and now we are near", lifted[0]);
+            _logger.LogInformation("[QUEST] {Name} is near the place of [{Ids}] now, put aside for the way there, counts again", ctx.Name, string.Join(",", lifted));
+        }
         id.PrunePathBlacklist();
 
         // 1. Resume every in-log accepted quest (the carried set -- durable truth).
@@ -1410,6 +1546,7 @@ public sealed class QuestPlanner : IBotPlanner
 
     public static bool IsPickable(QuestNode q, BotIdentity id)
          => q.Giver != null
+            && !(id.NormalRules && (q.Giver.HostileMask & BotIdentity.PlayerGroupMask(id.Race)) != 0)      // an enemy gives us no quest (FAULTS 199)
             && q.CanBeDone(id.NormalRules)                                // an event we know no way to bring about (escorts, scenes)
             && !q.TooMuchAlone(id.Level, !id.IsGrouped, id.NormalRules)   // an elite and nobody with us
             && q.Objectives.All(o => o.IsCreature)                       // GO-interact objectives: phase 2
@@ -1448,6 +1585,7 @@ public sealed class QuestPlanner : IBotPlanner
     private static string? PickableReject(QuestNode q, BotIdentity id)
     {
         if (q.Giver == null) return "giver-null";   // cb:fold pure predicate mirror of IsPickable, logging-only
+        if (id.NormalRules && (q.Giver.HostileMask & BotIdentity.PlayerGroupMask(id.Race)) != 0) return "giver-hostile";   // cb:fold as the line above
         if (!q.CanBeDone(id.NormalRules)) return "event";   // cb:fold pure predicate mirror of IsPickable, logging-only
         if (q.TooMuchAlone(id.Level, !id.IsGrouped, id.NormalRules)) return "elite-alone";   // cb:fold pure predicate mirror of IsPickable, logging-only
         if (id.NormalRules && q.Objectives.Any(o => Nowhere(o, q))) return "creature-nowhere";   // cb:fold as the line below
@@ -1522,6 +1660,28 @@ public sealed class QuestPlanner : IBotPlanner
         return dx * dx + dy * dy <= cap * cap;
     }
 
+    internal const int LandWantsQuests = 6;
+    internal static float WidestReach(BotContext ctx) => ZoneSafetyMap.GetMaxTravelDistance(ctx.Level, ctx.ZoneId, MaxReachTier);
+    /// <summary>The other continent, when this one has next to nothing left for our level: the place there with the most work for it, and how much that is.
+    /// Null while there is still enough here, or nothing better there (FAULTS 198).</summary>
+    internal static (Vec4 Place, int Quests)? LandOverTheSea(IEnumerable<QuestNode> pickable, int map, int level, Func<int, float, float, bool> bad) =>
+        LandOverTheSea(pickable, map, level, bad, _ => true, out _);
+    internal static (Vec4 Place, int Quests)? LandOverTheSea(IEnumerable<QuestNode> pickable, int map, int level, Func<int, float, float, bool> bad, Func<QuestNode, bool> withinReach, out string why)
+    {
+        why = "between the continents only";
+        if (map is not (0 or 1)) return null;
+        var ours = pickable.Where(q => q.Giver != null && QuestLevelOf(q) >= level - 4 && QuestLevelOf(q) <= level + 1).ToList();
+        var left = ours.Where(q => q.Giver!.Map == map && withinReach(q) && !bad(map, q.Giver.X, q.Giver.Y)).ToList();
+        why = $"still {left.Count} here: {string.Join(", ", left.OrderBy(q => QuestLevelOf(q)).Take(8).Select(q => $"{q.QuestId}/{QuestLevelOf(q)}@{q.Giver!.X:F0},{q.Giver.Y:F0}"))}";
+        if (left.Count >= 3) return null;
+        var there = ours.Where(q => q.Giver!.Map == 1 - map && ZoneSafetyMap.SameLandmass(1 - map, q.Giver.X, q.Giver.Y, 1 - map, 0, 0)
+            && !bad(1 - map, q.Giver.X, q.Giver.Y)).ToList();
+        var best = there.Select(q => (Quest: q, Around: there.Count(o => Dist2(q.Giver!.X, q.Giver.Y, o.Giver!.X, o.Giver.Y) < 900f)))
+            .OrderByDescending(c => c.Around).ThenBy(c => c.Quest.QuestId).FirstOrDefault();
+        why = $"{left.Count} here, {there.Count} there, at most {best.Around} around one place";
+        return best.Around < LandWantsQuests ? null : (new Vec4(best.Quest.Giver!.X, best.Quest.Giver.Y, best.Quest.Giver.Z, 1 - map), best.Around);
+    }
+
     /// <summary>
     /// Lowest escalation tier (0..MaxReachTier) at which at least one of <paramref name="pickable"/>
     /// is in reach of the bot, or -1 if none even at the widest tier. Tier 0 is the baseline cap;
@@ -1550,6 +1710,27 @@ public sealed class QuestPlanner : IBotPlanner
     {
         if (n.Giver == null || n.Giver.Map != ctx.MapId) return false;   // cb:fold per-quest filter predicate, outcome visible in gather adds
         return Dist2(ctx.Pos.X, ctx.Pos.Y, n.Giver.X, n.Giver.Y) <= LocalYards(n, ctx.NormalRules);
+    }
+
+    private const float LeftBehindYards = 600f;
+
+    /// <summary>A giver we passed on the way to something else is behind us: not back for it while there is other work. It is taken when we come by again (FAULTS 316).</summary>
+    internal void DropLeftBehind(BotContext ctx, QuestScratch q)
+    {
+        if (!ctx.NormalRules) return;   // cb:fold everybody else as before
+        List<BatchQuest>? behind = null;
+        foreach (var b in q.Batch)
+        {
+            if (b.Accepted || b.Failed || b.Node.Giver is not { } giver || giver.Map != ctx.MapId) continue;   // cb:fold per-quest scan, what is dropped is probed below
+            float far = Dist2(ctx.Pos.X, ctx.Pos.Y, giver.X, giver.Y);
+            b.NearestToGiver = MathF.Min(b.NearestToGiver, far);
+            if (far > b.NearestToGiver + LeftBehindYards) (behind ??= new()).Add(b);
+        }
+        if (behind == null || !q.Batch.Any(b => b.Accepted && !b.TurnedIn && !b.Failed && !b.Deferred && (IsComplete(ctx, b) || HasUnmet(ctx, b) || HasUnmetCast(ctx, b)))) return;   // cb:fold nothing behind, or nothing else to do
+        CircuitTrace.Hit(ctx.Guid, "quest: giver left behind, not back for it", behind[0].QuestId);
+        _logger.LogInformation("[QUEST] {Name} does not go back for [{Ids}], the giver is {D:F0} yd behind", ctx.Name, string.Join(",", behind.Select(b => b.QuestId)),
+            Dist2(ctx.Pos.X, ctx.Pos.Y, behind[0].Node.Giver!.X, behind[0].Node.Giver!.Y));
+        foreach (var b in behind) q.Batch.Remove(b);
     }
 
     /// <summary>For what our own class is asked we cross the town: the warriors' trainer of Razor Hill stands 160 yards from its
@@ -1657,7 +1838,7 @@ public sealed class QuestPlanner : IBotPlanner
             if (rem <= 0) continue;   // cb:fold per-objective hot filter, legs surface via dispatch probes
             // [FINDING_020] nearest spawn whose cell is NOT fleet-known no_path (null = every spawn of this
             // objective is blacklisted → no leg this tick; the quest re-competes when a cell lapses).
-            var pp = NearestPathableSpawnPoint(o.GrindMap, o.SpawnPositions, ctx.Pos.X, ctx.Pos.Y, o.GrindX, o.GrindY, o.GrindZ, ctx.Identity);
+            var pp = NearestPathableSpawnPoint(o.GrindMap, o.SpawnPositions, ctx.Pos.X, ctx.Pos.Y, o.GrindX, o.GrindY, o.GrindZ, ctx.Identity, o.CreatureEntry);
             if (pp is not { } p) continue;   // cb:fold per-objective hot filter, legs surface via dispatch probes
             yield return new GrindLeg(o.CreatureEntry, p.X, p.Y, p.Z, o.GrindMap, rem);   // kill objective — no alt entries, ever
         }
@@ -1668,7 +1849,7 @@ public sealed class QuestPlanner : IBotPlanner
             if (rem <= 0) continue;   // cb:fold per-objective hot filter, legs surface via dispatch probes
             var src = it.BestDropSource;                       // creature-sourced only (GO-sourced = phase 2)
             if (src == null || src.SpawnCount <= 0) continue;   // cb:fold per-objective hot filter, legs surface via dispatch probes
-            var pp = NearestPathableSpawnPoint(src.GrindMap, src.SpawnPositions, ctx.Pos.X, ctx.Pos.Y, src.GrindX, src.GrindY, src.GrindZ, ctx.Identity);   // [FINDING_020]
+            var pp = NearestPathableSpawnPoint(src.GrindMap, src.SpawnPositions, ctx.Pos.X, ctx.Pos.Y, src.GrindX, src.GrindY, src.GrindZ, ctx.Identity, src.CreatureEntry);   // [FINDING_020]
             if (pp is not { } p) continue;   // cb:fold per-objective hot filter, legs surface via dispatch probes
             yield return new GrindLeg(src.CreatureEntry, p.X, p.Y, p.Z, src.GrindMap, rem, it.AltDropEntries);
         }
@@ -1685,21 +1866,36 @@ public sealed class QuestPlanner : IBotPlanner
     // workable" stay one verdict.
     private (float X, float Y, float Z)? NearestPathableSpawnPoint(
         int mapId, IReadOnlyList<(float X, float Y, float Z)> spawns, float fromX, float fromY,
-        float fallbackX, float fallbackY, float fallbackZ, BotIdentity? who = null)
+        float fallbackX, float fallbackY, float fallbackZ, BotIdentity? who = null, int prey = 0)
     {
         if (spawns == null || spawns.Count == 0)
             return _safety.IsNoPathDest(mapId, fallbackX, fallbackY) || who?.FellHere(mapId, fallbackX, fallbackY, 2) == true ? null : (fallbackX, fallbackY, fallbackZ);   // cb:fold spawn helper without bot ctx, outcome visible at dispatch/workability probes
-        (float X, float Y, float Z)? best = null;
-        float bestD = float.MaxValue;
+        (float X, float Y, float Z)? best = null, full = null;
+        float bestD = float.MaxValue, fullD = float.MaxValue;
+        bool some = who is { HuntedOut.Count: > 0 };
         for (int i = 0; i < spawns.Count; i++)
         {
             float d = Dist2(fromX, fromY, spawns[i].X, spawns[i].Y);
-            if (d >= bestD) continue;   // cb:fold min-tracking detail without bot ctx
+            if (d >= bestD && (!some || d >= fullD)) continue;   // cb:fold min-tracking detail without bot ctx
             if (_safety.IsNoPathDest(mapId, spawns[i].X, spawns[i].Y)) continue;   // cb:fold spawn helper without bot ctx, outcome visible at dispatch/workability probes
             if (who?.FellHere(mapId, spawns[i].X, spawns[i].Y, 2) == true) continue;   // twice dead there: another place, or later   // cb:fold as the line above
-            bestD = d; best = spawns[i];
+            if (some && d < fullD && !who!.IsHuntedOut(prey, mapId, spawns[i].X, spawns[i].Y, DateTime.UtcNow)) { fullD = d; full = spawns[i]; }   // cb:fold as above, not hunted out
+            if (d < bestD) { bestD = d; best = spawns[i]; }   // cb:fold as above
         }
-        return best;
+        return full != null && fullD <= bestD + AnotherSpotYards ? full : best;
+    }
+
+    // Grown back after five minutes; whoever runs farther than this for another place could as well have waited.
+    internal const float AnotherSpotYards = 600f;
+
+    /// <summary>Is there a place for this prey that is not hunted out, near enough to go there now?</summary>
+    internal bool AnotherSpot(BotIdentity? who, QuestNode node, int map, float x, float y, int prey)
+    {
+        if (who == null || prey <= 0) return false;   // cb:fold pure question, the callers name the outcome
+        bool Fresh(IReadOnlyList<(float X, float Y, float Z)> spawns) => spawns is { Count: > 1 }
+            && NearestPathableSpawnPoint(map, spawns, x, y, 0, 0, 0, who, prey) is { } p && !who.IsHuntedOut(prey, map, p.X, p.Y, DateTime.UtcNow);
+        return node.Objectives.Any(o => o.IsCreature && o.CreatureEntry == prey && o.GrindMap == map && Fresh(o.SpawnPositions))
+            || node.ItemObjectives.Any(i => i.BestDropSource is { } src && src.CreatureEntry == prey && src.GrindMap == map && Fresh(src.SpawnPositions));
     }
 
 
@@ -1740,6 +1936,15 @@ public sealed class QuestPlanner : IBotPlanner
     // near work for something far (keeps the phase-2 <=BatchRadius gate honest). started-global is used
     // only by the far trek, which by construction runs AFTER near work is exhausted: there, finishing a
     // started quest first is the right fallback even if it's a band or two out.
+    // What lies around us comes before what lies in another land, whatever the levels say; only then started, level and the rest. By level alone a party walked
+    // 6540 yards for one quest past another at 129, those alone more than four hours in sixteen for the difference (main world, Dec 29, 2026, FAULTS 236,
+    // tools: measure/legs.py). A started quest counts half its way, or it would be dropped a few steps from the border; what our class teaches keeps its place.
+    internal static int Reach(bool started, bool ofOurClass, float yards)
+    {
+        float way = started ? yards * 0.5f : yards;
+        return ofOurClass || way < 1200f ? 0 : 1 + (int)((way - 1200f) / 1500f);
+    }
+
     private (BatchQuest Quest, GrindLeg Leg)? PriorityLeg(BotContext ctx, List<BatchQuest> live, bool startedGlobal)
     {
         // Lexicographic priority: STARTED (finish what you have accrued credit on) > lower QUEST LEVEL >
@@ -1751,7 +1956,7 @@ public sealed class QuestPlanner : IBotPlanner
         // and far; the near/far/turn-in sequencing is enforced by PHASE ORDER (phase-2 <=BatchRadius dispatch
         // gate, then turn-ins, then the phase-4b far fallback), not by re-ranking here. startedGlobal now
         // only labels the decision log.
-        var scored = new List<((int started, int level, int band, float dist) key, BatchQuest q, GrindLeg leg, string desc)>();
+        var scored = new List<((int reach, int started, int level, int band, float dist) key, BatchQuest q, GrindLeg leg, string desc)>();
         foreach (var b in live)
         {
             int started = HasProgress(ctx, b) ? 0 : 1;
@@ -1782,7 +1987,8 @@ public sealed class QuestPlanner : IBotPlanner
                 }
                 float d = Dist2(ctx.Pos.X, ctx.Pos.Y, leg.X, leg.Y);
                 int band = (int)(d / OrderSlackYards);
-                scored.Add(((started, level, band, d), b, leg,
+                int reach = ctx.NormalRules ? Reach(started == 0, started < 0, d) : 0;   // cb:fold per-leg key detail, chosen key logged below
+                scored.Add(((reach, started, level, band, d), b, leg,
                     $"[{b.QuestId}] st={started} lvl={(level == int.MaxValue ? -1 : level)} band={band} d={d:F0}"));
             }
         }
@@ -1887,23 +2093,34 @@ public sealed class QuestPlanner : IBotPlanner
 
     /// <summary>Needs a Core that knows OPEN_OBJECT (82d647d0d524 and later): never without it on the main world.</summary>
     internal static bool OpensObjects = true;
+    /// <summary>A party as well, each member an object of their own (GroupCoordinator.HandOutBoxes).</summary>
+    internal static bool OpensTogether = Environment.GetEnvironmentVariable("SUPERUI_OPEN") != "0";
+    // Fifteen eggs for each of five are 75, out of nests that spiders guard: a nest a minute, no more experience than without (second world, Dec 30, 2026, quest 1069).
+    private const int EachInAParty = 5;
+    private static bool MayOpen(BotIdentity id, QuestItemReq it) => OpensObjects && id.NormalRules && (!id.IsGrouped || OpensTogether && it.Count <= EachInAParty);
 
-    /// <summary>Can we get this thing? From a creature, or out of an object as long as we walk alone: in a party everybody needs one of their own.</summary>
+    /// <summary>Can we get this thing? From a creature, or out of an object. Until Dec 30, 2026 only alone, because in a party everybody needs one of their own: party H carried six such quests,
+    /// four of them for all five, and walked past them to hand in one quest at a time (main world, FAULTS 311).</summary>
     internal static bool ToBeHad(QuestNode q, QuestItemReq it, BotIdentity id) => it.BestDropSource != null
-        || OpensObjects && id.NormalRules && !id.IsGrouped && it.OnlyInObjects && it.GoSources.Any(g => g.SpawnPositions.Any(p => WithinObjectiveRail(q.Giver, g.Map, p.X, p.Y)));
+        || MayOpen(id, it) && it.OnlyInObjects && it.GoSources.Any(g => g.SpawnPositions.Any(p => WithinObjectRail(q.Giver, g.Map, p.X, p.Y)));
 
     /// <summary>A creature that stands nowhere until somebody calls it (the voidwalker of "The Binding"). Its place read as (0, 0), and whoever took the quest
     /// would have walked to the middle of the map (FAULTS 156).</summary>
     internal static bool Nowhere(QuestObjective o, QuestNode q) => o.IsCreature && o.Count > 0 && o.GrindX == 0 && o.GrindY == 0 && o.SpawnPositions.Count == 0
         && !IsCastDrivable(o, q.QuestId) && q.Deeds.Count == 0;
 
-    private static bool ToBeCalled(QuestObjective o, QuestNode q) => o.GrindX == 0 && o.GrindY == 0 && q.Deeds.Any(d => d.Calls && d.CreatureEntry == o.CreatureEntry);
+    /// <summary>What the resume loop leaves out because it cannot be finished. Here one part that could be done was enough to call the quest workable: Xanwolf
+    /// stood thirty minutes with the same decision 6,500 times, and both parties did for a while (main world, Dec 29, 2026, FAULTS 239).</summary>
+    internal static bool LeftOut(QuestNode node, BotIdentity id) => !node.CanBeDone(true) || node.Objectives.Any(o => !o.IsCreature || Nowhere(o, node))
+        || !node.ItemObjectives.All(it => ToBeHad(node, it, id));
+
+    internal static bool ToBeCalled(QuestObjective o, QuestNode q) => q.Deeds.Any(d => d.CreatureEntry == o.CreatureEntry && (d.Talks || d.Calls && o.GrindX == 0 && o.GrindY == 0));
 
     // The objects on this map that hold what is still missing.
     private static IEnumerable<QuestDeed> Objects(BotContext ctx, QuestNode node, QuestItemReq it)
-        => OpensObjects && ctx.NormalRules && ctx.Identity is { IsGrouped: false } && it.OnlyInObjects && it.Count > 0 && RawItemRemaining(ctx, node.QuestId, it) > 0
+        => ctx.NormalRules && ctx.Identity is { } id && MayOpen(id, it) && it.OnlyInObjects && it.Count > 0 && RawItemRemaining(ctx, node.QuestId, it) > 0
             ? it.GoSources.Where(g => g.SpawnCount > 0 && g.Map == ctx.MapId).Select(g => new QuestDeed
-                { ObjectEntry = g.GoEntry, Map = g.Map, Places = g.SpawnPositions.Where(p => WithinObjectiveRail(node.Giver, g.Map, p.X, p.Y)).ToList() })
+                { ObjectEntry = g.GoEntry, Map = g.Map, Places = g.SpawnPositions.Where(p => WithinObjectRail(node.Giver, g.Map, p.X, p.Y)).ToList() })
             : [];
 
     private (float X, float Y, float Z, float Dist)? NearestPlace(BotContext ctx, QuestDeed d, HashSet<(int, int)>? seen)
@@ -1913,11 +2130,17 @@ public sealed class QuestPlanner : IBotPlanner
         {
             if (seen != null && (d.ItemId > 0 || d.ObjectEntry > 0) && seen.Contains(SeenKey(d, x, y))) continue;   // cb:fold per-place scan, chosen deed probed at dispatch
             if (_safety.IsNoPathDest(d.Map, x, y) || ctx.Identity?.IsPathBlacklisted(x, y) == true) continue;   // cb:fold per-place scan, chosen deed probed at dispatch
+            if (ctx.NormalRules && ctx.Identity?.FellHere(d.Map, x, y, 2) == true) continue;   // twice dead there, as with hunting grounds (FAULTS 295)   // cb:fold as the line above
             float dist = Dist2(ctx.Pos.X, ctx.Pos.Y, x, y);
             if (best == null || dist < best.Value.Dist) best = (x, y, z, dist);   // cb:fold per-place scan, chosen deed probed at dispatch
         }
         return best;
     }
+
+    /// <summary>The counts are full and the server still waits: for a place as well. "The Algaz Gauntlet" (455) wants fourteen dragonmaws and the far end of the pass; Vorhand and Darbrook had them,
+    /// killed up to four times more instead of walking there and put it aside (main world, Dec 30, 2026, 10:23 to 10:48, FAULTS 282).</summary>
+    private bool PlaceMissing(BotContext ctx, BatchQuest b)
+        => ctx.NormalRules && b.Node.NeedsEvent && b.Node.Deeds.Any(d => d.ItemId == 0 && d.ObjectEntry == 0 && d.Map == ctx.MapId && NearestPlace(ctx, d, null) != null);
 
     private DeedLeg? NearestDeed(BotContext ctx, QuestScratch q)
     {
@@ -1957,7 +2180,7 @@ public sealed class QuestPlanner : IBotPlanner
         }
         CircuitTrace.Hit(ctx.Guid, "quest: walking to a deed", leg.Quest.QuestId);
         ctx.SetStep(leg.Deed.ItemId > 0 ? "to_use" : "to_place");
-        return MoveTo(new QuestNpcLocation { NpcEntry = 0, X = leg.X, Y = leg.Y, Z = leg.Z, Map = leg.Deed.Map });
+        return WalkToSpared(new QuestNpcLocation { NpcEntry = 0, X = leg.X, Y = leg.Y, Z = leg.Z, Map = leg.Deed.Map }, NeededAlive(leg.Deed));
     }
 
     private static StepResult OpenObject(BotContext ctx, BatchQuest b, QuestDeed d)
@@ -2009,6 +2232,7 @@ public sealed class QuestPlanner : IBotPlanner
             }
 
             if (node.TooMuchAlone(id.Level, !id.IsGrouped, ctx.NormalRules)) continue;   // the resume loop leaves it out as well   // cb:fold per-quest workability scan, verdict probed at derive phase 5
+            if (ctx.NormalRules && LeftOut(node, id)) continue;   // cb:fold per-quest workability scan, verdict probed at derive phase 5
             if (ctx.NormalRules && node.Deeds.Any(d => (node.NeedsEvent || d.Calls) && d.Map == ctx.MapId && NearestPlace(ctx, d, null) != null)) return qid;   // cb:fold per-quest workability scan, verdict probed at derive phase 5
 
             // INCOMPLETE -> workable iff a drivable creature/item leg is unmet ON THIS MAP (phase 2/4b).
@@ -2068,6 +2292,7 @@ public sealed class QuestPlanner : IBotPlanner
     private static bool IsGrey(QuestNode n, int botLevel)
     {
         if (n.MakesTheClass) return false;            // cb:fold pure predicate without bot ctx
+        if (n.BringsNothing) return true;             // cb:fold not worth the way at any level
         int ql = QuestLevelOf(n);
         if (ql <= 0) return false;                    // scaling / unknown level -> never auto-drop   // cb:fold pure predicate without bot ctx
         return ql <= GrayLevel(botLevel);
@@ -2105,6 +2330,10 @@ public sealed class QuestPlanner : IBotPlanner
         return ql > botLevel + RedMarginAt(botLevel);
     }
 
+    /// <summary>Objects stand where the table says, nothing is guessed as with the hunting grounds: only the length of the way counts. "Deepmoss Spider Eggs" is given in Ratchet and
+    /// lies in Stonetalon, 3,770 yards off (FAULTS 311).</summary>
+    private static bool WithinObjectRail(QuestNpcLocation? giver, int map, float x, float y) => giver == null || map == giver.Map && Dist2(giver.X, giver.Y, x, y) <= 4500f;
+
     // Drift rail predicate (2026-07-06). TRUE = the leg is sane relative to its own giver and may
     // be scored / dispatched / counted workable / newly acquired. FALSE = anomalous graph data:
     // the leg resolves on a different map than its giver, or farther than ObjectiveGiverRailYards
@@ -2126,10 +2355,41 @@ public sealed class QuestPlanner : IBotPlanner
     // ========================================================================
     // Geometry / batch bookkeeping
     // ========================================================================
-    private static bool AtNpc(BotContext ctx, QuestNpcLocation npc)
-        => npc.Map == ctx.MapId && Dist2(ctx.Pos.X, ctx.Pos.Y, npc.X, npc.Y) <= NpcReachYards;
+    private static bool AtNpc(BotContext ctx, QuestNpcLocation where)
+        => Strollers.Now(where) is var npc && npc.Map == ctx.MapId && Dist2(ctx.Pos.X, ctx.Pos.Y, npc.X, npc.Y) <= NpcReachYards;
 
     private static QuestNpcLocation TurnInNpc(BatchQuest b) => b.Node.TurnIn ?? b.Node.Giver!;
+
+    private const float SameNeighbourhood = 400f, SameEnder = 300f;
+
+    /// <summary>A goal in this neighbourhood goes before any hand-in. So does one three times nearer than the ender, as long as it has not failed: whoever hands in first walks the whole way back
+    /// for it. Bearraven left a goal 659 yards off for an ender 2,813 yards away, Xanwolf one at 1,367 for 6,243 (main world, Dec 30, 2026, seven times in three hours, FAULTS 278).</summary>
+    internal static bool GoalFirst(BotContext ctx, int questId, float goal, float ender)
+        => goal <= SameNeighbourhood || goal * 3f <= ender && !(ctx.Identity?.QuestFailStreak.ContainsKey(questId) ?? false);
+
+    /// <summary>The same for a thing to open, to use or a place to reach. Only hunting grounds were weighed against a hand-in: Darbrook came within 256 yards of the crate of 2038, sold what filled the
+    /// bags, and went off to an ender 2,744 yards away, where three elites waited; twelve times in 24 hours (main world, Dec 30, 2026, 11:49, FAULTS 287).</summary>
+    internal static bool DeedFirst(BotContext ctx, int questId, float deed, float ender, bool pays, float? goal)
+        => deed < ender && deed <= (goal ?? float.MaxValue) && (!pays || GoalFirst(ctx, questId, deed, ender));
+
+    /// <summary>Under normal rules, alone or as a party (each of them gets the reward): the finished quest whose reward, with all others handed in around the same place, brings most for each yard of the way;
+    /// null if none brings as much as walking and fighting do anyway, about one even enemy every 900 yards. Any unfinished goal closer than the ender went first, however
+    /// often it had failed: 541 times between 12:00 and 20:14, and the twenty carried 81 finished quests worth 52,600 experience (Dec 29, 2026, FAULTS 252).</summary>
+    internal static BatchQuest? HandInThatPays(BotContext ctx, List<BatchQuest> complete)
+    {
+        if (!ctx.NormalRules || ctx.Identity is not { } id) return null;
+        BatchQuest? best = null;
+        float most = (5 * id.Level + 45) / 900f;
+        foreach (var b in complete)
+        {
+            var at = TurnInNpc(b);
+            if (at.Map != ctx.MapId) continue;   // cb:fold per-item scan, chosen target probed at the call site
+            float worth = complete.Where(o => TurnInNpc(o) is var p && p.Map == at.Map && Dist2(p.X, p.Y, at.X, at.Y) <= SameEnder).Sum(o => o.Node.XpAt(id.Level));
+            float rate = worth / Math.Max(1f, Dist2(ctx.Pos.X, ctx.Pos.Y, at.X, at.Y));
+            if (rate >= most) { most = rate; best = b; }   // cb:fold max-tracking detail
+        }
+        return best;
+    }
 
     private static BatchQuest? Nearest(BotContext ctx, List<BatchQuest> set,
         Func<BatchQuest, (float X, float Y, int Map)> loc)
@@ -2158,10 +2418,22 @@ public sealed class QuestPlanner : IBotPlanner
     // ========================================================================
     // Command builders
     // ========================================================================
-    private static StepResult MoveTo(QuestNpcLocation loc)
-        => StepResult.Send(
+    private static StepResult MoveTo(QuestNpcLocation where)
+    {
+        var loc = Strollers.Now(where);
+        return StepResult.Send(
             new BridgeCommand("MOVE_TO", new { mapId = loc.Map, x = loc.X, y = loc.Y, z = loc.Z }),
             "TASK_COMPLETE", TravelDeadline);
+    }
+
+    // To a creature that is needed alive, for the giver's thing to be used on it: nobody strikes at it on the way, and whoever sees it has arrived. The party
+    // killed the bear its hunter had come to tame, twice, twenty-seven minutes on foot (main world, Dec 29, 2026, 14:27 and 14:55, FAULTS 232).
+    internal static StepResult WalkToSpared(QuestNpcLocation loc, int spare)
+        => spare <= 0 ? MoveTo(loc) : StepResult.Send(
+            new BridgeCommand("MOVE_TO", new { mapId = loc.Map, x = loc.X, y = loc.Y, z = loc.Z, spare_entry = spare }),
+            "TASK_COMPLETE", TravelDeadline);
+
+    internal static int NeededAlive(QuestDeed? d) => d is { ItemId: > 0, Calls: false, ObjectEntry: <= 0 } ? d.CreatureEntry : 0;
 
     // Dispatch one objective grind leg — shared by the NEAR sweep (phase 2) and the FAR lone-trek
     // (phase 4b). pick.Leg's coords come from UnmetLegs, which already resolves to the real spawn
@@ -2175,6 +2447,67 @@ public sealed class QuestPlanner : IBotPlanner
     // mob on approach and grinds in place; its single TASK_COMPLETE = this leg. Held (SelfSolo)
     // survives the goal bounce + the in-flight WAIT so the reconcile re-issues within one STATE
     // cycle if C++ drops the task.
+    /// <summary>The count is full, and the place is good: fifteen more of them before the next walk, as a player does. The twenty walked for half of their time and hunted
+    /// in one place for 9 % of it; an hour of that brought 7,100 experience with enemies two to five levels below, everything together 4,400; among those of the own level 9.7 deaths an hour (main world, Dec 29,
+    /// 21:53 to Dec 30, 2026, 03:35, measure/stay.py, FAULTS 267). Those with an odd number first, to compare (measure/halves.py); SUPERUI_STAY = 0 nobody, 1 everybody, 2 odd numbers (default; seen at work on the second world on Dec 30 at 09:02).</summary>
+    internal static bool WorthStaying(BotContext ctx, int level, DateTime now, int? who = null)
+        => ctx.NormalRules && ctx.Guid > 0 && ((who ?? WhoStays) == 1 || (who ?? WhoStays) == 2 && (ctx.Guid & 1) == 1) && ctx.Identity is { IsGrouped: false } id && !ctx.Dead
+           && level >= ctx.Level - 5 && level <= ctx.Level - 2 && ctx.Durability > 25 && ctx.FreeSlots >= 4
+           && now - ctx.LastKillUtc < TimeSpan.FromSeconds(90) && !id.FellHere(ctx.MapId, ctx.Pos.X, ctx.Pos.Y, 2);
+    private static readonly int WhoStays = int.TryParse(Environment.GetEnvironmentVariable("SUPERUI_STAY"), out int who) ? who : 2;
+    private const int StayKills = 15;
+
+    private StepResult? StaysAWhile(BotContext ctx, QuestScratch q)
+    {
+        if (q.Hunting is not { } hunt || q.Active is not { } done || done.QuestId != hunt.Quest) return null;   // cb:fold no hunt just ended
+        q.Hunting = null;
+        if (done.Node.EliteLevel > 0 || UnmetLegs(ctx, done).Any(l => l.CreatureEntry == hunt.Entry) || !WorthStaying(ctx, _safety.LevelOf(hunt.Entry), DateTime.UtcNow)) return null;   // cb:fold on as before
+        CircuitTrace.Hit(ctx.Guid, "quest: count full and the place is good, stays a while", hunt.Entry);
+        _logger.LogInformation("[QUEST] {Name} stays here for {N} more of {Entry} (level {Level}, we {Own}) after [{Id}]", ctx.Name, StayKills, hunt.Entry, _safety.LevelOf(hunt.Entry), ctx.Level, done.QuestId);
+        q.Active = null;
+        ctx.ClearObjective();
+        ctx.SetStep("staying");
+        return StepResult.Send(new BridgeCommand("SET_TASK", new { task = "GRIND", x = ctx.Pos.X, y = ctx.Pos.Y, z = ctx.Pos.Z, radius = GrindRadius, creature_entry = hunt.Entry, kill_count = StayKills }),
+            "TASK_COMPLETE", StayDeadline);
+    }
+    private static readonly TimeSpan StayDeadline = TimeSpan.FromMinutes(3);      // each kill gives two more minutes
+
+    internal const float LongWalk = 400f;
+    internal static readonly TimeSpan StayAtMost = TimeSpan.FromMinutes(40), StayForgotten = TimeSpan.FromMinutes(25);
+    private const int GoodKills = 4;      // sixty an hour; good hunts brought seventy, five would have spoken every other hour, four once an hour each (replayed over six hours)
+
+    /// <summary>Is the hunt good right here: four that are worth it within four minutes and 250 yards (herds stand far apart: of five of Baldmoon's three were within 150)? What most of them were, null if not. The count of a quest that has just been filled was the only
+    /// occasion before, five times in three hours for ten of them, fifteen kills each; hunting in one place brought 6,900 to 9,000 experience an hour, everything else 3,500, and half of all
+    /// time went into walking (main world, Dec 30, 2026, 10:21 to 13:25, FAULTS 296).</summary>
+    internal static (int Entry, int Kills)? GoodHunt(BotContext ctx, Func<int, int> levelOf, DateTime now, int? who = null)
+    {
+        if (now < ctx.NoStayBefore) return null;
+        if (ctx.Staying is { } s && now - s.Last <= StayForgotten && now - s.Since > StayAtMost) return null;   // for a while, not for ever: the quests wait
+        var here = ctx.KillsLately.Where(k => k.Map == ctx.MapId && now - k.Utc <= TimeSpan.FromMinutes(4) && Dist2(k.X, k.Y, ctx.Pos.X, ctx.Pos.Y) <= 250f
+            && WorthStaying(ctx, levelOf(k.Entry), now, who)).GroupBy(k => k.Entry).OrderByDescending(g => g.Count()).ToList();
+        return here.Sum(g => g.Count()) >= GoodKills ? (here[0].Key, here[0].Count()) : null;
+    }
+
+    /// <summary>Before a long walk: where the hunt is good one hunts on, as long as it stays good.</summary>
+    private StepResult? HuntsOn(BotContext ctx, QuestScratch q, StepResult next)
+    {
+        if (!ctx.NormalRules || next is not StepResult.Issue { Command: { Type: "MOVE_TO" } go }) return null;   // cb:fold no walk
+        float Of(string key) => go.Payload.TryGetValue(key, out var v) ? Convert.ToSingle(v) : 0f;
+        float yards = (int)Of("mapId") == ctx.MapId ? Dist2(ctx.Pos.X, ctx.Pos.Y, Of("x"), Of("y")) : float.MaxValue;
+        if (yards < LongWalk || GoodHunt(ctx, _safety.LevelOf, DateTime.UtcNow) is not { } hunt) return null;   // cb:fold on as planned
+        var now = DateTime.UtcNow;
+        ctx.Staying = (ctx.Staying is { } s && now - s.Last <= StayForgotten ? s.Since : now, now);
+        CircuitTrace.Hit(ctx.Guid, "quest: the hunt is good here, the long walk waits", hunt.Entry);
+        _logger.LogInformation("[QUEST] {Name} stays here for {N} more of {Entry} (level {Level}, we {Own}), {K} of them in four minutes, before a walk of {D:F0} yd", ctx.Name, StayKills, hunt.Entry,
+            _safety.LevelOf(hunt.Entry), ctx.Level, hunt.Kills, yards);
+        q.Active = null;
+        q.Hunting = null;
+        ctx.ClearObjective();
+        ctx.SetStep("staying");
+        return StepResult.Send(new BridgeCommand("SET_TASK", new { task = "GRIND", x = ctx.Pos.X, y = ctx.Pos.Y, z = ctx.Pos.Z, radius = GrindRadius, creature_entry = hunt.Entry, kill_count = StayKills }),
+            "TASK_COMPLETE", StayDeadline);
+    }
+
     private StepResult DispatchObjectiveLeg(BotContext ctx, QuestScratch q, (BatchQuest Quest, GrindLeg Leg) pick)
     {
         // [FINDING_017 follow-up] Another bot already proved this leg's dest cell unpathable
@@ -2197,6 +2530,7 @@ public sealed class QuestPlanner : IBotPlanner
         q.ActiveSlot = 0;                               // legs aren't slot-routed (item legs live in ItemObjectives)
         ctx.SetStep("to_objective");
         var leg = pick.Leg;
+        q.Hunting = (leg.CreatureEntry, pick.Quest.QuestId);
         ctx.SetObjective(Objective.Grind(ObjectiveSource.SelfSolo,
             leg.CreatureEntry, leg.X, leg.Y, leg.Z,
             leg.Map, leg.Count > 0 ? leg.Count : 1,
@@ -2400,6 +2734,16 @@ public sealed class QuestPlanner : IBotPlanner
             CircuitTrace.HitNote(ctx.Guid, "quest: group - leg failed under order", ctx.Failure.Reason);
             // A spell we have not learned: the party's planner puts the quest aside, the trainer has it.
             if ((NotLearnedYet(ctx.Failure) || NobodyHere(ctx.Failure)) && DateTime.UtcNow - ctx.Failure.Utc < TimeSpan.FromSeconds(10)) return StepResult.Wait();   // cb:fold named by the probe above
+            // The own object is gone, locked or out of reach: the party's planner names another.
+            if (OpensNow(o) && ctx.Box is { } box && ctx.Failure is { CommandType: "OPEN_OBJECT" or "MOVE_TO" } shut)
+            {
+                CircuitTrace.HitNote(ctx.Guid, "quest: group - not this object, another", shut.Reason);
+                ctx.BoxDone = (box, shut.Reason);
+                ctx.Box = null;
+                ctx.Failure = null;
+                ctx.SetStep("grp_opened");
+                return StepResult.Wait();
+            }
             // Using a quest's thing: nobody there is for the party's planner to read, a thing used up or lost is for us to replace.
             if (ctx.Failure is { CommandType: "QUEST_USE" } use)
             {
@@ -2414,9 +2758,19 @@ public sealed class QuestPlanner : IBotPlanner
                     return StepResult.Fire(new BridgeCommand("ABANDON_QUEST", new { quest_id = o.QuestId }));
                 }
             }
+            if (ctx.NormalRules && ctx.Failure is { CommandType: "QUEST_INTERACT" } no && no.Reason.Contains("cannot_reward") && ctx.Step == "grp_turnin"
+                && NextCompleteAtEnder(ctx, o.TargetNpcEntry) is int refused && ctx.QuestLog[refused].Status != QuestStatusComplete)
+            {
+                CircuitTrace.Hit(ctx.Guid, "quest: group - the hand-in is refused, put aside", refused);
+                _logger.LogInformation("[QUEST] {Name} is refused at the hand-in of [{Id}], put aside for {Min} min", ctx.Name, refused, RefusedHandInMinutes);
+                ctx.Identity?.DeferQuest(refused, TimeSpan.FromMinutes(RefusedHandInMinutes));
+            }
             if (ctx.Step == "grp_cast") ctx.SetStep("grp_cast_failed");   // cb:fold no acknowledgement: the same spell again
             // The party's planner reads this one and drops the objective for everybody (GroupCoordinator).
             if (ctx.Failure is { CommandType: "GRIND" or "MOVE_TO", Reason: "too_strong" } heavy && DateTime.UtcNow - heavy.Utc < TimeSpan.FromSeconds(10))
+                return StepResult.Wait();   // cb:fold named by the probe above
+            // Hunted out: the party's planner names the next place, if there is one and the others say so too.
+            if (ctx.NormalRules && o.QuestId > 0 && ctx.Failure is { CommandType: "GRIND", Reason: "no_target", Prey: > 0, Answered: false } gone && DateTime.UtcNow - gone.Utc < TimeSpan.FromSeconds(10))
                 return StepResult.Wait();   // cb:fold named by the probe above
             if (ctx.Failure.CommandType == "GRIND" && ctx.Failure.Reason == "no_target")
             {
@@ -2500,26 +2854,69 @@ public sealed class QuestPlanner : IBotPlanner
     internal static bool NotLearnedYet(WaitFailure f) => f.CommandType == "QUEST_CAST" && f.Reason.Contains("unknown_spell");
 
     internal static bool NobodyHere(WaitFailure f) => f.CommandType == "QUEST_CAST" && f.Reason.Contains("target_not_found")
-        || f.CommandType == "QUEST_USE" && f.Reason.Contains("no_target");
+        || f.CommandType == "QUEST_USE" && (f.Reason.Contains("no_target") || f.Reason.Contains("has_pet"));      // refused every two seconds, and nobody read it
 
     /// <summary>The steps in which the planner does something else for a quest than kill, fetch or talk.</summary>
-    internal static bool IsErrandStep(string? step) => step is "to_cast" or "casting" or "to_place" or "to_use" or "using";
+    internal static bool IsErrandStep(string? step) => step is "to_cast" or "casting" or "to_place" or "to_use" or "using" || IsOpenStep(step);
+
+    internal static bool IsOpenStep(string? step) => step is "to_open" or "opening";
+
+    /// <summary>The objects of this quest that hold something this one still lacks.</summary>
+    internal static IEnumerable<PartyBox> BoxesOwed(BotContext ctx, QuestNode node)
+        => !ctx.QuestLog.TryGetValue(node.QuestId, out var e) || e.Status == QuestStatusComplete ? []
+            : node.ItemObjectives.Where(it => it.OnlyInObjects && it.Count > 0 && RawItemRemaining(ctx, node.QuestId, it) > 0)
+                .SelectMany(it => it.GoSources).SelectMany(g => g.SpawnPositions.Select(p => new PartyBox(node.QuestId, g.GoEntry, p.X, p.Y, p.Z, g.Map)));
+
+    internal static bool OpensNow(GroupOrder o) => o.Phase == GroupPhase.Errand && o.TargetNpcEntry < 0;
+
+    internal static (int, int) BoxKey(PartyBox b) => Spot(b.X, b.Y);
+
+    // The party's planner names the object of each (GroupCoordinator.HandOutBoxes). Who lacks nothing or has none at the moment stands by.
+    private static StepResult GroupOpen(BotContext ctx, GroupOrder o)
+    {
+        if (ctx.Box is not { } box || box.Quest != o.QuestId)
+        {
+            if (AtNpc2D(ctx, NpcOf(o), 16f)) return StepResult.Wait();   // cb:fold standing by, the phase probe names the errand
+            CircuitTrace.Hit(ctx.Guid, "quest: group errand - on the way to the objects", o.QuestId);
+            ctx.SetStep("grp_travel");
+            return MoveTo(new QuestNpcLocation { X = o.TargetPos.X, Y = o.TargetPos.Y, Z = o.TargetPos.Z, Map = o.TargetPos.Map });
+        }
+        if (ctx.Step == "grp_open")
+        {
+            CircuitTrace.Hit(ctx.Guid, "quest: group errand - object opened", box.Entry);
+            ctx.BoxDone = (box, null);
+            ctx.Box = null;
+            ctx.SetStep("grp_opened");
+            return StepResult.Wait();
+        }
+        if (Dist2(ctx.Pos.X, ctx.Pos.Y, box.X, box.Y) > 8f)
+        {
+            CircuitTrace.Hit(ctx.Guid, "quest: group errand - to the own object", box.Entry);
+            ctx.SetStep("grp_travel");
+            return MoveTo(new QuestNpcLocation { X = box.X, Y = box.Y, Z = box.Z, Map = box.Map });
+        }
+        CircuitTrace.Hit(ctx.Guid, "quest: group errand - opening", box.Entry);
+        ctx.SetStep("grp_open");
+        return StepResult.Send(new BridgeCommand("OPEN_OBJECT", new { quest_id = box.Quest, entry = box.Entry }), "OPEN_OBJECT_ACK", TimeSpan.FromSeconds(150));
+    }
 
     // Whoever holds the quest does it, each for itself (the server credits a place or a use to the one who was there or used it);
     // the others stand beside them and fight what comes. Until Dec 28, 2026 a party had no such phase and stood eight minutes on
     // "hold" for the priest's quest, again and again.
     private StepResult GroupErrand(BotContext ctx, GroupOrder o)
     {
+        if (OpensNow(o)) return GroupOpen(ctx, o);   // cb:fold an object, named there
         var spot = NpcOf(o);
         var node = _quests.GetQuest(o.QuestId);
         bool owes = node != null && ctx.QuestLog.TryGetValue(o.QuestId, out var entry) && entry.Status != QuestStatusComplete;
         var deed = owes ? node!.Deeds.FirstOrDefault(d => d.Map == o.TargetPos.Map && d.CreatureEntry == o.TargetNpcEntry) : null;
-        float reach = !owes ? 16f : deed is { ItemId: 0 } ? 3f : deed is { Calls: true } ? 5f : deed != null ? 45f : NpcReachYards;
+        int alive = NeededAlive(node?.Deeds.FirstOrDefault(d => d.Map == o.TargetPos.Map && d.CreatureEntry == o.TargetNpcEntry));
+        float reach = !owes ? alive > 0 ? 45f : 16f : deed is { ItemId: 0 } ? 3f : deed is { Calls: true } ? 5f : deed != null ? 45f : NpcReachYards;
         if (!AtNpc2D(ctx, spot, reach))
         {
             CircuitTrace.Hit(ctx.Guid, "quest: group errand - on the way", o.QuestId);
             ctx.SetStep("grp_travel");
-            return MoveTo(spot);
+            return WalkToSpared(spot, alive);
         }
         if (!owes) return StepResult.Wait();   // cb:fold standing guard, the phase probe names the errand
         if (deed is { ItemId: 0 }) return StepResult.Wait();   // cb:fold inside the place: the Core reports it, the next STATE shows it
@@ -2703,6 +3100,7 @@ public sealed class QuestPlanner : IBotPlanner
     {
         var stage = (Brain.DungeonStage)o.TargetNpcEntry;
         bool tank = ctx.Guid == o.AnchorGuid, inside = ctx.MapId == (stage == Brain.DungeonStage.Out ? o.TargetPos.Map : o.QuestId);
+        bool here = ctx.MapId == o.TargetPos.Map;      // the same pace before the door, FAULTS 181
         var spot = NpcOf(o);
         switch (stage)
         {
@@ -2725,19 +3123,23 @@ public sealed class QuestPlanner : IBotPlanner
                 CircuitTrace.Hit(ctx.Guid, "quest: dungeon - on the way to the door");
                 ctx.SetStep("dgn_to_door");
                 return MoveTo(spot);
-            case Brain.DungeonStage.Step when tank && inside:
+            case Brain.DungeonStage.Meet when !inside && !Brain.DungeonDriver.InYard(ctx, o.TargetPos):
+                CircuitTrace.Hit(ctx.Guid, "quest: dungeon - to where the pace begins");
+                ctx.SetStep("dgn_to_door");
+                return MoveTo(spot);
+            case Brain.DungeonStage.Step when tank && here:
                 CircuitTrace.Hit(ctx.Guid, "quest: dungeon - the tank takes a step");
                 ctx.SetStep("dgn_step");
                 return StepResult.Send(new BridgeCommand("DUNGEON_STEP", new { x = o.TargetPos.X, y = o.TargetPos.Y, z = o.TargetPos.Z }), "DUNGEON_STEP_ACK", TimeSpan.FromSeconds(45));
-            case Brain.DungeonStage.Gather when !tank && inside && !AtNpc2D(ctx, spot, 8f):
+            case Brain.DungeonStage.Gather when !tank && here && !AtNpc2D(ctx, spot, 8f):
                 CircuitTrace.Hit(ctx.Guid, "quest: dungeon - to the tank");
                 ctx.SetStep("dgn_gather");
                 return MoveTo(spot);
-            case Brain.DungeonStage.Back when inside && !ctx.InCombat && !AtNpc2D(ctx, spot, 8f):
+            case Brain.DungeonStage.Back when here && !ctx.InCombat && !AtNpc2D(ctx, spot, 8f):
                 CircuitTrace.Hit(ctx.Guid, "quest: dungeon - back to the camp to rest");
                 ctx.SetStep("dgn_back");
                 return MoveTo(spot);
-            case Brain.DungeonStage.Help when inside && !ctx.InCombat && !AtNpc2D(ctx, spot, 15f):
+            case Brain.DungeonStage.Help when here && !ctx.InCombat && !AtNpc2D(ctx, spot, 15f):
                 CircuitTrace.Hit(ctx.Guid, "quest: dungeon - to the one who fights alone");
                 ctx.SetStep("dgn_help");
                 return MoveTo(spot);
@@ -2759,6 +3161,7 @@ public sealed class QuestPlanner : IBotPlanner
             if (!AtNpc2D(ctx, point, GroupDefendArriveYards))
             {
                 CircuitTrace.Hit(ctx.Guid, "quest: group defend - converging to point");
+                ctx.ConvergeSentUtc = DateTime.UtcNow;
                 ctx.SetStep("grp_dconverge");
                 return MoveTo(point);
             }
@@ -2772,6 +3175,16 @@ public sealed class QuestPlanner : IBotPlanner
             CircuitTrace.Hit(ctx.Guid, "quest: group defend - converged, standing guard");
             ctx.SetStep("grp_defend");
             return StepResult.Fire(new BridgeCommand("SET_TASK", new { task = "IDLE" }));
+        }
+
+        // Away from the point, not fighting and nobody sent it anywhere: the walk was dropped for a friend's fight, or it ran off to help. The order stays the
+        // same, so nobody called it again: party A waited two minutes for two who stood 70 and 86 yards off (main world, Dec 29, 2026, 19:09, FAULTS 250).
+        if (ctx.NormalRules && !ctx.InCombat && !ctx.Dead && !AtNpc2D(ctx, point, GroupStrayYards) && DateTime.UtcNow - ctx.ConvergeSentUtc > ConvergeAgain)
+        {
+            CircuitTrace.Hit(ctx.Guid, "quest: group defend - strayed from the point, called again");
+            ctx.ConvergeSentUtc = DateTime.UtcNow;
+            ctx.SetStep("grp_dconverge");
+            return MoveTo(point);
         }
 
         return StepResult.Wait();
@@ -2867,8 +3280,8 @@ public sealed class QuestPlanner : IBotPlanner
 
         // Fresh arrival. Does THIS member actually need the vendor? (Same thresholds the coordinator
         // gated the whole group on -- a member that's fine just holds so the team stays together.)
-        // Whoever is short of something sells first: what nobody needs pays for the food.
-        bool needsSell = ctx.FreeSlots <= 0 || ctx.NormalRules && ctx.Shops && ctx.Step != "grp_vendor_wait";
+        // Under normal rules everybody sells once who has come to the counter: it takes a second, and the next stop is that much further off (FAULTS 328).
+        bool needsSell = ctx.FreeSlots <= 0 || ctx.NormalRules && ctx.Step != "grp_vendor_wait";
         bool needsRepair = ctx.RepairDueBelow(GroupVendorRepairBelowDurability);
         if (needsSell || needsRepair)
         {
@@ -2910,7 +3323,7 @@ public sealed class QuestPlanner : IBotPlanner
         int classBit = QuestGraphLoader.ClassToBitmask(id.ClassId);
         var active = new HashSet<int>(ctx.QuestLog.Keys);
         foreach (var q in _quests.GetAvailableQuests(raceBit, classBit, id.Level, id.CompletedQuestIds, active, at: id.At))
-            if (q.Giver?.NpcEntry == giverEntry)
+            if (q.Giver?.NpcEntry == giverEntry && !(ctx.NormalRules && id.DeferredQuestIds.ContainsKey(q.QuestId)))      // refused a moment ago: the next on the list
             {
                 CircuitTrace.Hit(ctx.Guid, "quest: group accept scan - eligible quest at giver", q.QuestId);
                 return q.QuestId;
@@ -2918,13 +3331,21 @@ public sealed class QuestPlanner : IBotPlanner
         return null;
     }
 
+    /// <summary>Whether this member of a party has something to hand in with this quest: done, or one that is only brought to somebody. The party went to the shaman's giver five times in a day for
+    /// "Call of Fire" (1527): the server had it open though the torch was in the bag, so its holder never asked, and the party's planner called it done. That word died with every start of the web
+    /// app, and five went again, 98 minutes in all (main world, Dec 30, 2026, FAULTS 302). Asked and refused, it is put aside like any other.</summary>
+    internal static bool HandsIn(BotContext m, int questId, QuestNode? node)
+        => m.QuestLog.TryGetValue(questId, out var e) &&
+           (e.Status == QuestStatusComplete || m.NormalRules && node != null && node.TalkOnly(true) && m.Identity?.DeferredQuestIds.ContainsKey(questId) != true);
+    internal const int RefusedHandInMinutes = 240;
+
     // The next quest THIS bot holds at server-COMPLETE whose turn-in is the stamped ender.
     private int? NextCompleteAtEnder(BotContext ctx, int enderEntry)
     {
         foreach (var kv in ctx.QuestLog)
         {
-            if (kv.Value.Status != QuestStatusComplete) continue;   // cb:fold per-quest log guard, match probed below
             var q = _quests.GetQuest(kv.Key);
+            if (!HandsIn(ctx, kv.Key, q)) continue;   // cb:fold per-quest log guard, match probed below
             var ender = q?.TurnIn ?? q?.Giver;
             if (ender != null && ender.NpcEntry == enderEntry)
             {

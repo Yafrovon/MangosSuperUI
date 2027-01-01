@@ -1479,7 +1479,7 @@
 
         <div id="smMapMode" class="content-body" style="display: flex; gap: 16px; padding-top: 16px;">
             <!-- Sidebar Browser -->
-            <div id="smSidebar" class="card" style="width: 280px; min-width: 280px; max-height: calc(100vh - 130px);">
+            <div id="smSidebar" class="card" style="width: 280px; min-width: 280px; max-height: calc(100vh - var(--subnav-height) - 130px);">
                 <div class="sm-sidebar-search">
                     <input type="text" id="smSearchInput" placeholder="Search symbols, types, enums, files..." />
                 </div>
@@ -1504,7 +1504,7 @@
                 <div id="smToolbar" class="card" style="display: none;"></div>
 
                 <!-- Main Card -->
-                <div id="smMainCard" class="card" style="flex: 1; max-height: calc(100vh - 240px); display: flex; flex-direction: column; overflow: hidden;">
+                <div id="smMainCard" class="card" style="flex: 1; max-height: calc(100vh - var(--subnav-height) - 240px); display: flex; flex-direction: column; overflow: hidden;">
                     <div id="smStatsBar" class="sm-stats-bar" style="display: none;"></div>
 
                     <!-- View content (graph, body, trace) -->
@@ -1534,7 +1534,7 @@
             </div>
 
             <!-- Detail Panel (right side) -->
-            <div id="smDetailPanel" class="card" style="width: 320px; min-width: 320px; display: none; max-height: calc(100vh - 130px); overflow-y: auto;"></div>
+            <div id="smDetailPanel" class="card" style="width: 320px; min-width: 320px; display: none; max-height: calc(100vh - var(--subnav-height) - 130px); overflow-y: auto;"></div>
         </div>
     </div>
 </div>

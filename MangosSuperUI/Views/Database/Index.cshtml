@@ -1515,7 +1515,7 @@
 
         <div class="content-body" style="display: flex; gap: 16px; padding-top: 16px;">
             <!-- Table Sidebar -->
-            <div id="tableSidebar" class="card" style="width: 280px; min-width: 280px; max-height: calc(100vh - 130px);">
+            <div id="tableSidebar" class="card" style="width: 280px; min-width: 280px; max-height: calc(100vh - var(--subnav-height) - 130px);">
                 <div class="db-sidebar-search">
                     <input type="text" id="tableSearchInput" placeholder="Filter tables..." />
                 </div>
@@ -1532,7 +1532,7 @@
                 <!-- Toolbar -->
                 <div id="toolbar" class="card" style="display: none;"></div>
                 <!-- Data Grid -->
-                <div id="dataGrid" class="card" style="flex: 1; max-height: calc(100vh - 240px);">
+                <div id="dataGrid" class="card" style="flex: 1; max-height: calc(100vh - var(--subnav-height) - 240px);">
                     <div class="db-empty-state">
                         <i class="fa-solid fa-table"></i>
                         <p>Select a table from the sidebar to begin</p>
@@ -1544,7 +1544,7 @@
             </div>
 
             <!-- Relationship Panel (slides in from right) -->
-            <div id="relPanel" class="card" style="width: 340px; min-width: 340px; display: none; max-height: calc(100vh - 130px); overflow-y: auto;"></div>
+            <div id="relPanel" class="card" style="width: 340px; min-width: 340px; display: none; max-height: calc(100vh - var(--subnav-height) - 130px); overflow-y: auto;"></div>
         </div>
     </div>
 </div>

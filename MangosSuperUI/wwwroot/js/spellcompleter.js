@@ -317,7 +317,7 @@
                         '" class="sc-icon" data-icon-path="' + escapeHtml(ic.path) + '" />';
                 }).join('') + '</div>';
         } else {
-            iconHtml += '<span class="text-muted">(no custom icons yet — generate some in Spell Creator)</span>';
+            iconHtml += '<span class="text-muted">(no custom icons yet)</span>';
         }
 
         // ── effects: three slots, prefilled from the source spell ──

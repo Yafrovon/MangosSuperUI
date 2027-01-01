@@ -43,4 +43,5 @@ None yet.
 
 | Dungeon | Visits | All bosses | Clean | Last |
 |---|---|---|---|---|
-| Ragefire Chasm, copies of party H at 15 | 21 | 3 | 1 | Dec 28, 20:31 to 21:38, visit 21: 53 pulls, no death |
+| Ragefire Chasm, copies of party H at 15 | 22 | 4 | 1 | Visit 21, Dec 28, 20:31 to 21:38: 53 pulls, no death. Visit 22 not counted (restarts for tests). Visit 23, from Dec 28, 23:52: all four bosses, the last at 01:28 on Dec 29: 98 minutes, 51 pulls, ten deaths, one wipe at 00:33 (FAULTS 178), not clean |
+| The Deadmines, Alliance copies raised to 18 | 1 | 0 | 0 | Visit 1, from Dec 29, 01:58: Rhahk'Zor dead 02:18:35, wiped by Sneed's Shredder 02:38 to 02:40 (FAULTS 187, 188); Shredder dead at the second try, wiped by Sneed at 16 % 02:54 (190), Sneed then lost by a restart; no death from 03:01 to 03:33, then wiped by Gilnid (46 % when the tank fell) with two craftsmen, weight 30 at a limit of 19; Gilnid dead at the second try 03:52:10 without a loss (195); iron door open 04:13:49; Mr. Smite dead at the first try 04:35:59, tank lost four seconds before; fifth wipe on the upper deck 05:18:34 (200); goes on, but restarted in between at 02:35 for a new Core, so it can not count as clean. Before the door ten deaths and more in the mine (FAULTS 181), not counted here |

@@ -286,7 +286,7 @@
         /* vh-based so the extra width from collapsing the picker is matched by
            extra height, instead of a fixed box floating in a tall empty page */
         .pt-recipe-list {
-            max-height: calc(100vh - 330px);
+            max-height: calc(100vh - var(--subnav-height) - 330px);
             min-height: 320px;
             overflow-y: auto;
         }

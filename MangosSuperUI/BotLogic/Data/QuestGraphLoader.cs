@@ -211,7 +211,7 @@ public class QuestGraphLoader
                 quest.Title.StartsWith("<TEST>"))
                 continue;
 
-            results.Add(quest.GivenNear(at));
+            results.Add(quest.GivenNear(at, (raceBit & (2 | 16 | 32 | 128)) != 0 ? 1 | 4 : 1 | 2));       // as BotIdentity.PlayerGroupMask
         }
 
         return results;
@@ -267,6 +267,7 @@ public class QuestGraphLoader
 
             // Step 6b: Load gameobject drop sources (for items not dropped by creatures)
             await LoadGameObjectDropSourcesAsync(conn, quests);
+            await LoadElitesAroundObjectsAsync(conn, quests);
 
             // Step 7: Load item names
             await LoadItemNamesAsync(conn, quests);
@@ -278,6 +279,8 @@ public class QuestGraphLoader
             // Step 8: Build PrevQuests lists (mirrors VMaNGOS ObjectMgr prevQuests)
             // Two sources: (a) PrevQuestId on this quest, (b) reverse NextQuestId edges
             BuildPrevQuestsLists(quests);
+            var given = quests.Values.Where(n => n.ClassMask != 0).SelectMany(Rewards).Distinct().ToList();
+            MarkGearOnly(quests, given.Count == 0 ? [] : (await conn.QueryAsync<int>("SELECT DISTINCT entry FROM item_template WHERE inventory_type = 0 AND entry IN @given", new { given })).ToHashSet());
 
             _quests = quests;
             _loaded = true;
@@ -469,7 +472,9 @@ public class QuestGraphLoader
                 RewChoiceItemId4, RewChoiceItemId5, RewChoiceItemId6,
                 RewItemId1, RewItemId2, RewItemId3, RewItemId4, RewSpell, RewSpellCast
             FROM quest_template
-            WHERE patch = 0");
+            WHERE patch = 0
+              -- quests of a trade nobody here has learned (herbalism, smithing ...); poisons and picking locks come with the class (FAULTS 246)
+              AND RequiredSkill IN (0, 40, 633)");
 
         var quests = new Dictionary<int, QuestNode>();
 
@@ -539,6 +544,14 @@ public class QuestGraphLoader
             list.Add(new QuestObjective { Slot = slot, CreatureOrGOId = creatureOrGO, Count = count });
     }
 
+    // One place may hold any of up to five kinds of creature (id to id5). By the first alone 44 quests up to level 60 asked for somebody who stands nowhere,
+    // the Defias Looters of "The People's Militia" (13) among them (Dec 29, 2026, FAULTS 239).
+    internal const string EverySpawn = @"(SELECT id AS entry, map, position_x, position_y, position_z FROM creature
+        UNION ALL SELECT id2, map, position_x, position_y, position_z FROM creature WHERE id2 > 0
+        UNION ALL SELECT id3, map, position_x, position_y, position_z FROM creature WHERE id3 > 0
+        UNION ALL SELECT id4, map, position_x, position_y, position_z FROM creature WHERE id4 > 0
+        UNION ALL SELECT id5, map, position_x, position_y, position_z FROM creature WHERE id5 > 0)";
+
     private static void AddItemReq(List<QuestItemReq> list, int slot, int itemId, int count)
     {
         if (itemId > 0 && count > 0)
@@ -562,6 +575,10 @@ public class QuestGraphLoader
                     places++;
                 }
 
+            foreach (int quest in await conn.QueryAsync<int>(
+                "SELECT DISTINCT q.entry FROM quest_template q JOIN quest_start_scripts s ON s.id = q.StartScript WHERE q.SpecialFlags & 2 AND s.command = 60"))
+                if (quests.TryGetValue(quest, out var walker)) walker.Escort = true;
+
             var tools = (await conn.QueryAsync<(int Quest, int Item, int Spell, string Name)>(@"
                 SELECT q.entry, q.SrcItemId, i.spellid_1, MAX(s.name)
                 FROM quest_template q JOIN item_template i ON i.entry = q.SrcItemId JOIN spell_template s ON s.entry = i.spellid_1
@@ -578,7 +595,7 @@ public class QuestGraphLoader
                 var wanted = tools.SelectMany(t => (targets.Contains(t.Spell) ? targets[t.Spell] : names[TamedName(t.Name) ?? "-"])
                     .Distinct().Select(e => (t.Quest, t.Item, Entry: e))).ToList();
                 var spawns = (await conn.QueryAsync<(int Entry, int Map, float X, float Y, float Z)>(
-                    "SELECT DISTINCT id, map, position_x, position_y, position_z FROM creature WHERE id IN @Ids",
+                    "SELECT DISTINCT c.entry, c.map, c.position_x, c.position_y, c.position_z FROM " + EverySpawn + " c WHERE c.entry IN @Ids",
                     new { Ids = wanted.Select(w => w.Entry).DefaultIfEmpty(0).Distinct() })).ToLookup(x => x.Entry);
                 foreach (var (quest, item, entry) in wanted)
                     foreach (var g in spawns[entry].GroupBy(x => x.Map))
@@ -595,11 +612,28 @@ public class QuestGraphLoader
                 FROM quest_template q JOIN item_template i ON i.entry = q.SrcItemId JOIN spell_template s ON s.entry = i.spellid_1
                 JOIN gameobject_template g ON g.type = 8 AND g.data0 = s.requiresSpellFocus JOIN gameobject o ON o.id = g.entry
                 WHERE q.patch = 0 AND q.ReqCreatureOrGOId1 > 0 AND s.requiresSpellFocus > 0 AND s.effect1 = 61
-                  AND NOT EXISTS (SELECT 1 FROM creature c WHERE c.id = q.ReqCreatureOrGOId1)");
+                  AND NOT EXISTS (SELECT 1 FROM creature c WHERE q.ReqCreatureOrGOId1 IN (c.id, c.id2, c.id3, c.id4, c.id5))");
             foreach (var g in calls.GroupBy(c => (c.Quest, c.Item, c.Creature, c.Map)))
                 if (quests.TryGetValue(g.Key.Quest, out var node))
                 {
                     node.Deeds.Add(new QuestDeed { ItemId = g.Key.Item, CreatureEntry = g.Key.Creature, Calls = true, Map = g.Key.Map, Places = g.Select(c => (c.X, c.Y, c.Z)).ToList() });
+                    // It comes as a friend and turns on the caller six seconds later (its script changes the faction): no friend to be spared. Trapirl walked off
+                    // from the giver without the quest (Dec 28, 2026, 22:24).
+                    foreach (var called in node.Objectives.Where(x => x.CreatureEntry == g.Key.Creature)) called.TargetFriendly = false;
+                    uses++;
+                }
+            // Whom a quest asks for and an answer in its own talk gives the credit: walked up to and talked to. The fifteen of the Horde went to hunt the body of
+            // Mankrik's wife (4921, "Beaten Corpse") again and again, those alone for nearly ten hours of one day (main world, Dec 29, 2026, FAULTS 238).
+            var talks = await conn.QueryAsync<(int Quest, int Creature, int Map, float X, float Y, float Z)>(@"
+                SELECT DISTINCT q.entry, c.id, c.map, c.position_x, c.position_y, c.position_z
+                FROM quest_template q JOIN creature_template t ON t.entry IN (q.ReqCreatureOrGOId1, q.ReqCreatureOrGOId2, q.ReqCreatureOrGOId3, q.ReqCreatureOrGOId4)
+                JOIN gossip_menu_option o ON o.menu_id = t.gossip_menu_id JOIN gossip_scripts s ON s.id = o.action_script_id AND s.command = 83
+                JOIN creature c ON c.id = t.entry
+                WHERE t.gossip_menu_id > 0 AND q.ReqSpellCast1 = 0");
+            foreach (var g in talks.GroupBy(t => (t.Quest, t.Creature, t.Map)))
+                if (quests.TryGetValue(g.Key.Quest, out var node))
+                {
+                    node.Deeds.Add(new QuestDeed { CreatureEntry = g.Key.Creature, Talks = true, Map = g.Key.Map, Places = g.Select(t => (t.X, t.Y, t.Z)).Distinct().ToList() });
                     uses++;
                 }
             _logger.LogInformation("QuestGraphLoader: {Places} places to reach, {Uses} things to use; {Unknown} event quests nobody knows how to do",
@@ -643,17 +677,31 @@ public class QuestGraphLoader
 
     // ── Query 2: Quest Givers ─────────────────────────────────────────────
 
+    /// <summary>
+    /// A letter, a grave or a crate gives and takes quests too, 235 and 201 of them. Such a thing has a number below zero, as in the quests' own
+    /// objectives. Without them the shaman's fire quest had nobody to be handed to (Dec 29, 2026, FAULTS 180). Not what stands there for a festival only.
+    /// </summary>
     private async Task LoadQuestGiversAsync(System.Data.IDbConnection conn, Dictionary<int, QuestNode> quests)
     {
         var rows = await conn.QueryAsync<dynamic>(@"
             SELECT
-                cqr.quest, cqr.id AS npc_entry,
+                cqr.quest, CAST(cqr.id AS SIGNED) AS npc_entry,
                 ct.name,
-                c.position_x, c.position_y, c.position_z, c.map
+                c.position_x, c.position_y, c.position_z, c.map, c.guid, CAST(COALESCE(ft.hostile_mask, 0) AS SIGNED) AS hostile_mask
             FROM creature_questrelation cqr
             JOIN creature_template ct ON ct.entry = cqr.id AND ct.patch = 0
             JOIN creature c ON c.id = cqr.id
-            ORDER BY cqr.quest, cqr.id, c.guid");
+            LEFT JOIN faction_template ft ON ft.id = ct.faction AND ft.build = (SELECT MAX(ft2.build) FROM faction_template ft2 WHERE ft2.id = ft.id)
+            UNION ALL
+            SELECT r.quest, -CAST(r.id AS SIGNED), g.name, o.position_x, o.position_y, o.position_z, o.map, o.guid, 0
+            FROM gameobject_questrelation r
+            JOIN quest_template q ON q.entry = r.quest AND (q.SpecialFlags & 1) = 0
+            JOIN gameobject_template g ON g.entry = r.id AND g.patch = (SELECT MAX(p.patch) FROM gameobject_template p WHERE p.entry = r.id)
+            JOIN gameobject o ON o.id = r.id AND o.spawntimesecsmin >= 0 AND 10 BETWEEN o.patch_min AND o.patch_max
+            WHERE 10 BETWEEN r.patch_min AND r.patch_max
+              AND NOT EXISTS (SELECT 1 FROM creature_questrelation c WHERE c.quest = r.quest)
+              AND NOT EXISTS (SELECT 1 FROM game_event_gameobject e WHERE e.guid = o.guid)
+            ORDER BY quest, npc_entry, guid");
 
         int resolved = 0;
         foreach (var r in rows)
@@ -668,7 +716,8 @@ public class QuestGraphLoader
                     X = (float)r.position_x,
                     Y = (float)r.position_y,
                     Z = (float)r.position_z,
-                    Map = (int)r.map
+                    Map = (int)r.map,
+                    HostileMask = (int)Convert.ToInt64(r.hostile_mask)
                 };
                 if (quest.Giver != null && quest.Giver.NpcEntry != spawn.NpcEntry)
                 {
@@ -691,13 +740,22 @@ public class QuestGraphLoader
     {
         var rows = await conn.QueryAsync<dynamic>(@"
             SELECT
-                cir.quest, cir.id AS npc_entry,
+                cir.quest, CAST(cir.id AS SIGNED) AS npc_entry,
                 ct.name,
-                c.position_x, c.position_y, c.position_z, c.map
+                c.position_x, c.position_y, c.position_z, c.map, c.guid
             FROM creature_involvedrelation cir
             JOIN creature_template ct ON ct.entry = cir.id AND ct.patch = 0
             JOIN creature c ON c.id = cir.id
-            ORDER BY cir.quest, cir.id, c.guid");
+            UNION ALL
+            SELECT r.quest, -CAST(r.id AS SIGNED), g.name, o.position_x, o.position_y, o.position_z, o.map, o.guid
+            FROM gameobject_involvedrelation r
+            JOIN quest_template q ON q.entry = r.quest AND (q.SpecialFlags & 1) = 0
+            JOIN gameobject_template g ON g.entry = r.id AND g.patch = (SELECT MAX(p.patch) FROM gameobject_template p WHERE p.entry = r.id)
+            JOIN gameobject o ON o.id = r.id AND o.spawntimesecsmin >= 0 AND 10 BETWEEN o.patch_min AND o.patch_max
+            WHERE 10 BETWEEN r.patch_min AND r.patch_max
+              AND NOT EXISTS (SELECT 1 FROM creature_involvedrelation c WHERE c.quest = r.quest)
+              AND NOT EXISTS (SELECT 1 FROM game_event_gameobject e WHERE e.guid = o.guid)
+            ORDER BY quest, npc_entry, guid");
 
         int resolved = 0;
         foreach (var r in rows)
@@ -769,15 +827,15 @@ public class QuestGraphLoader
         // Load individual spawn positions + creature names
         var rows = await conn.QueryAsync<dynamic>(@"
             SELECT
-                c.id AS creature_entry,
+                c.entry AS creature_entry,
                 ct.name,
                 c.map,
                 c.position_x,
                 c.position_y,
                 c.position_z
-            FROM creature c
-            JOIN creature_template ct ON ct.entry = c.id AND ct.patch = 0
-            WHERE c.id IN @Entries",
+            FROM " + EverySpawn + @" c
+            JOIN creature_template ct ON ct.entry = c.entry AND ct.patch = 0
+            WHERE c.entry IN @Entries",
             new { Entries = creatureEntries });
 
         var result = new Dictionary<int, List<CreatureSpawn>>();
@@ -1091,15 +1149,15 @@ public class QuestGraphLoader
         {
             var spawnRows = await conn.QueryAsync<dynamic>(@"
                 SELECT
-                    c.id AS creature_entry,
+                    c.entry AS creature_entry,
                     ct.name,
                     c.map,
                     c.position_x,
                     c.position_y,
                     c.position_z
-                FROM creature c
-                JOIN creature_template ct ON ct.entry = c.id AND ct.patch = 0
-                WHERE c.id IN @Entries",
+                FROM " + EverySpawn + @" c
+                JOIN creature_template ct ON ct.entry = c.entry AND ct.patch = 0
+                WHERE c.entry IN @Entries",
                 new { Entries = dropCreatureEntries.ToList() });
 
             foreach (var r in spawnRows)
@@ -1328,6 +1386,36 @@ public class QuestGraphLoader
     /// game objects (chests, barrels, herb nodes, etc.) via gameobject_loot_template.
     /// Loads GO spawn positions so bots can walk to and interact with them.
     /// </summary>
+    // Which things lie among elites (FAULTS 257). Small queries, matched here: joined in the database it took more than a minute.
+    private async Task LoadElitesAroundObjectsAsync(System.Data.IDbConnection conn, Dictionary<int, QuestNode> quests)
+    {
+        try
+        {
+            var hostile = new Dictionary<int, (int Build, int Mask)>();
+            foreach (var r in await conn.QueryAsync<(int Id, int Build, int Mask)>("SELECT id, build, hostile_mask FROM faction_template"))
+                if (!hostile.TryGetValue(r.Id, out var had) || r.Build > had.Build) hostile[r.Id] = (r.Build, r.Mask);
+            var elite = (await conn.QueryAsync<(int Entry, int Level, int Faction)>("SELECT entry, level_max, faction FROM creature_template WHERE patch = 0 AND `rank` IN (1, 2, 3)"))
+                .Where(e => hostile.TryGetValue(e.Faction, out var f) && (f.Mask & 1) != 0).ToDictionary(e => e.Entry, e => e.Level);      // bit 1: every player
+            var cells = new Dictionary<(int, int, int), List<(float X, float Y, float Z, int Level)>>();
+            foreach (var c in await conn.QueryAsync<(int Id, int Map, float X, float Y, float Z)>(
+                "SELECT id, map, position_x, position_y, position_z FROM creature WHERE map IN (0, 1) AND 10 BETWEEN patch_min AND patch_max"))
+                if (elite.TryGetValue(c.Id, out int level))
+                {
+                    var cell = QuestNode.EliteCell(c.Map, c.X, c.Y);
+                    if (!cells.TryGetValue(cell, out var here)) cells[cell] = here = new();
+                    here.Add((c.X, c.Y, c.Z, level));
+                }
+            foreach (var item in quests.Values.SelectMany(n => n.ItemObjectives).Where(i => i.GoSources.Count > 0))
+                item.AmongElites = QuestNode.ElitesAround(item.GoSources.Where(g => g.Map is 0 or 1).SelectMany(g => g.SpawnPositions.Select(p => (g.Map, p.X, p.Y, p.Z))), cells);
+            var hard = quests.Values.Where(n => n.AmongElites > 0).OrderBy(n => n.QuestLevel).Select(n => $"{n.QuestId}:{n.AmongElites}").ToList();
+            _logger.LogInformation("QuestGraphLoader: {N} quests have their things among elites: {List}", hard.Count, string.Join(" ", hard));
+        }
+        catch (Exception ex) { _logger.LogWarning(ex, "QuestGraphLoader: elites around objects not loaded, nobody is kept from them"); }
+    }
+
+    /// <summary>The locks of ore veins and herbs: every lock of Lock.dbc (build 5875) that opens by mining or herbalism only. Nobody here has learned either (FAULTS 326).</summary>
+    internal static readonly int[] GatheringLocks = [8, 9, 10, 11, 18, 19, 20, 21, 22, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 38, 39, 40, 41, 42, 45, 47, 48, 49, 50, 51, 379, 380, 399, 400, 439, 440, 441, 442, 443, 444, 519, 521, 719, 939, 1119, 1120, 1121, 1122, 1123, 1124, 1632];
+
     private async Task LoadGameObjectDropSourcesAsync(System.Data.IDbConnection conn, Dictionary<int, QuestNode> quests)
     {
         // Find item objectives that have no creature drop source
@@ -1353,8 +1441,8 @@ public class QuestGraphLoader
             FROM gameobject_loot_template golt
             JOIN gameobject_template gt ON gt.data1 = golt.entry AND gt.type = 3
             JOIN gameobject g ON g.id = gt.entry
-            WHERE golt.item IN @ItemIds AND (ABS(golt.ChanceOrQuestChance) >= 10 OR golt.ChanceOrQuestChance = 0)",
-            new { ItemIds = itemsWithNoCreatureDrop });
+            WHERE golt.item IN @ItemIds AND (ABS(golt.ChanceOrQuestChance) >= 10 OR golt.ChanceOrQuestChance = 0) AND gt.data0 NOT IN @Gathering",
+            new { ItemIds = itemsWithNoCreatureDrop, Gathering = GatheringLocks });
 
         // Group by (itemId, goEntry) → aggregate spawn positions
         // One source for each map an object stands on: until Dec 28, 2026 all of them were taken for the giver's map.
@@ -1533,6 +1621,26 @@ public class QuestGraphLoader
         _logger.LogInformation(
             "QuestGraphLoader: built PrevQuests — {Direct} direct, {Reverse} reverse edges, {Chain} prev-chain edges",
             directCount, reverseCount, chainCount);
+    }
+
+    private static IEnumerable<int> Rewards(QuestNode n) => new[] { n.RewItemId1, n.RewItemId2, n.RewItemId3, n.RewItemId4, n.RewChoiceItemId1, n.RewChoiceItemId2, n.RewChoiceItemId3,
+        n.RewChoiceItemId4, n.RewChoiceItemId5, n.RewChoiceItemId6 }.Where(i => i > 0);
+
+    /// <summary>Marks the class quests at whose end stands neither a spell nor a thing that is not worn (a totem, a tome).</summary>
+    internal static void MarkGearOnly(IReadOnlyDictionary<int, QuestNode> quests, IReadOnlySet<int> notWorn)
+    {
+        var next = new Dictionary<int, HashSet<int>>();
+        void Link(int from, int to) { if (from > 0 && to > 0 && from != to) (next.TryGetValue(from, out var s) ? s : next[from] = new()).Add(to); }
+        foreach (var n in quests.Values.Where(n => n.ClassMask != 0))
+        {
+            Link(Math.Abs(n.PrevQuestId), n.QuestId);
+            Link(n.QuestId, n.NextQuestInChain);
+            Link(n.QuestId, Math.Abs(n.NextQuestId));
+            Link(n.QuestId, n.BreadcrumbForQuestId);
+        }
+        bool Makes(int id, HashSet<int> seen) => seen.Add(id) && quests.TryGetValue(id, out var n) && n.ClassMask != 0
+            && (n.TeachesSpell || Rewards(n).Any(notWorn.Contains) || next.TryGetValue(id, out var on) && on.Any(i => Makes(i, seen)));
+        foreach (var n in quests.Values.Where(n => n.ClassMask != 0)) n.GearOnly = !Makes(n.QuestId, new());
     }
 
     // ── Race/Class Bitmask Helpers ─────────────────────────────────────────

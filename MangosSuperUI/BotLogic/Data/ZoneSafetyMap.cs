@@ -200,6 +200,9 @@ public class ZoneSafetyMap
         return true;
     }
 
+    /// <summary>The highest level this creature comes in, 0 = unknown or no enemy worth the name.</summary>
+    internal int LevelOf(int entry) => _byEntry.TryGetValue(entry, out var c) && !c.Critter ? c.MaxLevel : 0;
+
     public GrindCell? FindGrindCell(
         int mapId, float botX, float botY, int botLevel, float maxRadiusYards, Team team,
         int lowOffset = 5, int highOffset = 2, int dangerCeil = 3,

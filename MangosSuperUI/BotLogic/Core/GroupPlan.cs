@@ -148,6 +148,9 @@ public enum GroupPhase
 // ACTIVE through the travel / accept / turn-in phases that carry NO kill objective — so
 // GoalSelector routes a grouped member to Goal.Questing whenever Phase != None, not only
 // when a kill mob is stamped (§7.5). HasObjective is the narrower "there is a mob to grind".
+/// <summary>An object that holds something for a quest, and where it stands.</summary>
+internal readonly record struct PartyBox(int Quest, int Entry, float X, float Y, float Z, int Map);
+
 public readonly record struct GroupOrder
 {
     public GroupPhase Phase { get; }
@@ -289,16 +292,19 @@ public sealed class GroupPlan
     internal static readonly TimeSpan GainWindow = TimeSpan.FromMinutes(4);
 
     /// <summary>A trip goes on while the last of the party still comes nearer: forty yards nearer than ever before buy the same four minutes.</summary>
-    internal bool NearerLetsItGoOn(Outstanding pending, float yards, DateTime now)
+    internal bool NearerLetsItGoOn(Outstanding pending, float yards, DateTime now, float road = -1)
     {
-        if (NearestYards >= 0 && yards > NearestYards - 40f) return false;
-        bool nearer = NearestYards >= 0;
-        NearestYards = yards;
-        if (!nearer || pending.DeadlineUtc >= now + GainWindow) return false;
+        bool straight = NearestYards >= 0 && yards <= NearestYards - 40f, byRoad = road >= 0 && NearestRoad >= 0 && road <= NearestRoad - 40f;
+        if (NearestYards < 0 || straight) NearestYards = yards;
+        if (road >= 0 && (NearestRoad < 0 || byRoad)) NearestRoad = road;
+        if (!straight && !byRoad || pending.DeadlineUtc >= now + GainWindow) return false;
         pending.DeadlineUtc = now + GainWindow;
         return true;
     }
-    internal float NearestYards { get; set; } = -1;
+    internal float NearestYards { get => _nearestYards; set { _nearestYards = value; if (value < 0) NearestRoad = -1; } }
+    private float _nearestYards = -1;
+    /// <summary>The same along the road (FAULTS 270), -1 = not told.</summary>
+    internal float NearestRoad { get; private set; } = -1;
 
     /// <summary>The clock of a leg stands still while the party does something else (trainer, smith, someone fallen). Both parties were
     /// called off on the way to hand in a quest because those minutes were counted (Dec 28, 2026).</summary>
@@ -309,6 +315,9 @@ public sealed class GroupPlan
         if (pending == null || away < TimeSpan.FromSeconds(10)) return TimeSpan.Zero;
         if (pending.SentUtc > now - away) away = now - pending.SentUtc;
         pending.DeadlineUtc += away;
+        // Whoever comes back from there begins the way anew: party H had been 300 yards before its goal, went to the trainers, and the 2,100 yards back were
+        // never "nearer than ever"; given up a few hundred yards before it (main world, Dec 30, 2026, 02:37 to 02:53, FAULTS 266).
+        if (away > TimeSpan.FromSeconds(60)) NearestYards = -1;
         return away;
     }
     internal DateTime AskedUtc { get; set; }
@@ -355,14 +364,75 @@ public sealed class GroupPlan
     public DateTime NextSupplyTripUtc { get; set; }
 
     /// <summary>Open (or re-affirm) the memoized vendor target for this window.</summary>
-    public void SetVendorTarget(int npcEntry, Vec4 pos)
+    public void SetVendorTarget(int npcEntry, Vec4 pos, bool repairs = true)
     {
+        VendorRepairs = repairs;
         VendorNpcEntry = npcEntry;
         VendorPos = pos;
+        _shopNearest = float.MaxValue;
+        _shopNearerUtc = default;
+        _lingersSinceUtc = null;
     }
+
+    /// <summary>What the party came for is done, and some of us are still at the counter: half a minute for them. Five stood there at 07:59:44, one had sold a second later, and with that the stop
+    /// was over; Keldvale carried 35 things to sell through eight stops at seven merchants. 31 stops of party H in a day, 35 sales (main world, Dec 30 and 31, 2026, FAULTS 328).</summary>
+    internal bool Lingers(bool someAtCounter, DateTime now)
+    {
+        if (!someAtCounter) return false;   // cb:fold pure judgement, the caller names the outcome
+        _lingersSinceUtc ??= now;
+        return now - _lingersSinceUtc < TimeSpan.FromSeconds(30);
+    }
+    private DateTime? _lingersSinceUtc;
+
+    /// <summary>The three minutes of a shopping stop counted from the call, not from the counter: from the hunting ground the walk alone took two and more, so five stops
+    /// in one hour ended before or while the party stood there, and the same two lacked the same things (main world, Dec 30, 2026, 14:27 to 15:17, FAULTS 306). While the
+    /// last of those who need something still comes nearer the stop stands, and three quarters of a minute longer for the buying; never more than a quarter of an hour.</summary>
+    internal bool ShopStands(double seconds, float farthest, DateTime now)
+    {
+        if (farthest < _shopNearest - 8f) { _shopNearest = farthest; _shopNearerUtc = now; }   // cb:fold clock of the approach, the caller names the outcome
+        return ShopStands(seconds, now);
+    }
+    internal bool ShopStands(double seconds, DateTime now) => seconds < ShopSeconds || seconds < ShopSecondsAtMost && now - _shopNearerUtc < TimeSpan.FromSeconds(45);
+    internal const double ShopSeconds = 180, ShopSecondsAtMost = 900;
+    /// <summary>Only a smith cures broken gear; at any other merchant the window is over when the bags are empty again.</summary>
+    internal bool VendorRepairs { get; private set; } = true;
+
+    /// <summary>Merchants the party set out for and did not reach. Party H set out four times in three quarters of an hour for a smith in Felwood, 1,300 yards off as the crow flies
+    /// and behind the mountains, was called back half way and set out again (main world, Dec 30, 2026, 17:46 to 18:32, FAULTS 309).</summary>
+    private readonly List<(Vec4 At, DateTime Until)> _shopsNotReached = new();
+    internal List<Vec4> ShopsNotReached(DateTime now)
+    {
+        _shopsNotReached.RemoveAll(s => now >= s.Until);
+        return _shopsNotReached.ConvertAll(s => s.At);
+    }
+    internal bool NoteShopNotReached(float farthest, DateTime now)
+    {
+        if (VendorNpcEntry == 0 || farthest < 40f) return false;   // cb:fold pure judgement, the caller names the outcome
+        _shopsNotReached.Add((VendorPos, now.AddHours(3)));
+        return true;
+    }
+    /// <summary>Objects emptied or not found lately, and until when nobody is sent there; when the last one was opened, and how many since then would not open.</summary>
+    internal Dictionary<PartyBox, DateTime> BoxesShut { get; } = new();
+    internal DateTime BoxOpenedUtc { get; set; }
+    internal int BoxesRefused { get; set; }
+    internal DateTime HomeTogetherNotBefore { get; set; }
+    internal DateTime NextHomeAskUtc { get; set; }
+    /// <summary>How many belong to the party, whether they are here at the moment or not.</summary>
+    internal int Belong { get; set; }
+    private float _shopNearest = float.MaxValue;
+    private DateTime _shopNearerUtc;
 
     /// <summary>Close the window — the errand is over (need cleared) or was force-released (cap
     /// tripped). Next open re-derives the vendor fresh.</summary>
+    /// <summary>Since when the party waits for its fallen at the quiet place.</summary>
+    internal DateTime WaitsSinceUtc { get; set; }
+
+    /// <summary>Who of the party found nobody left of the prey at the present place, and when.</summary>
+    internal Dictionary<int, DateTime> FoundNobody { get; } = new();
+    internal int FoundNobodyOf { get; set; }
+    /// <summary>One of us said so a second time.</summary>
+    internal DateTime FoundNobodyAgain { get; set; }
+
     public void ClearVendorTarget()
     {
         VendorNpcEntry = 0;
@@ -401,6 +471,14 @@ public sealed class GroupPlan
     /// the same place within four minutes (FAULTS 158).</summary>
     internal List<Vec4> CalmTrail { get; } = new();
     internal List<(DateTime Utc, Vec4 At)> Fell { get; } = new();
+    /// <summary>Whose own memory of falls (BotMemory) is in <see cref="Fell"/> already.</summary>
+    internal HashSet<int> FellKnownFrom { get; } = new();
+    /// <summary>Who called the prey of the quest under way too strong, and when; since when somebody has been saying so.</summary>
+    internal Dictionary<int, DateTime> TooStrong { get; } = new();
+    internal int TooStrongQuest { get; set; }
+    /// <summary>The errand nobody present holds, and since when. The one who does may only be away for a restart.</summary>
+    internal (int Quest, DateTime Since) NobodyHolds { get; set; }
+    internal DateTime TooStrongSince { get; set; }
     internal Vec4 RetreatTo { get; set; }
     internal Vec4? WaitAt { get; set; }
     /// <summary>Where a party without a quest hunts, and until when.</summary>
@@ -430,7 +508,9 @@ public sealed class GroupPlan
     internal Vec4? Refuge(DateTime now, IEnumerable<Vec4> living, Vec4? town = null)
     {
         var calm = FallBackTo(now);
-        if (CalmTrail.Contains(calm)) return calm;
+        // Calm, but not beside the dead: the last safe place stands in the trail as well, and party A fell back 13 yards, into the middle of the keep that had just beaten it. It never came to the
+        // town below (main world, Dec 30, 2026, 12:56, FAULTS 295).
+        if (CalmTrail.Contains(calm) && !Fell.Any(f => (now - f.Utc).TotalMinutes <= 15 && Yards(f.At, calm) < FarFromTheDead)) return calm;
         if (town != null) return town;   // cb:fold named by the caller
         foreach (var p in living)
             if (Fell.Count > 0 && Fell.All(f => Yards(f.At, p) >= FarFromTheDead)) return p;
@@ -438,6 +518,9 @@ public sealed class GroupPlan
     }
     public bool RetreatPending { get; set; }
     public DateTime? RetreatUntil { get; set; }
+
+    /// <summary>What everybody was told last; it stands while some of them ride (FAULTS 175).</summary>
+    internal GroupOrder LastOrder { get; set; }
     public bool PendingGrinderDefer { get; set; }
 
     /// <summary>Fix 4 (2026-07-04): the exhaust escape ladder. LastExhaustSet fingerprints the
@@ -452,6 +535,18 @@ public sealed class GroupPlan
     public int ExhaustCycles { get; set; }
     /// <summary>Normal rules: nothing left near, so quests of the next village count before the party settles down to grind.</summary>
     internal bool WideReach { get; set; }
+    /// <summary>Nothing left within the wide reach either: the place on this continent with the most work for us, and until when we are on the way there.</summary>
+    internal (Vec4 At, DateTime Until)? Hub { get; set; }
+    /// <summary>Such places we have set out for already, and until when they are not chosen again.</summary>
+    internal List<(Vec4 At, DateTime Until)> HubsTried { get; } = new();
+    private readonly List<(Vec4 At, DateTime Until)> _looked = new();
+    /// <summary>May we look around here for more work before a long trip? Not again at the same place for twenty minutes, two if something was found: what is not taken by then was no good.</summary>
+    internal bool MayLookAround(Vec4 here, DateTime now) => !_looked.Any(l => now < l.Until && l.At.Map == here.Map && Yards(l.At, here) < 500f);
+    internal void LookedAround(Vec4 here, bool found, DateTime now)
+    {
+        _looked.RemoveAll(l => now >= l.Until);
+        _looked.Add((here, now + TimeSpan.FromMinutes(found ? 2 : 20)));
+    }
 
     /// <summary>The group's weakest present-member level captured when the current path_unsafe
     /// grind-lock BEGAN (2026-07-03). A path_unsafe lock waits ONLY on the weakest member's level
@@ -483,7 +578,7 @@ public sealed class GroupPlan
     internal DateTime? PupilsSince { get; set; }
 
     /// <summary>The party walks to the town where most of its pupils have a trainer (null: it does not).</summary>
-    internal (Vec4 Place, DateTime Until)? SchoolTrip { get; set; }
+    internal (Vec4 Place, DateTime Until, DateTime Last, float Nearest)? SchoolTrip { get; set; }
     internal DateTime NoSchoolBefore { get; set; }
 
     /// <summary>The quest some of us carry and others here could still take: the party passes its giver first (QuestId 0 = none).</summary>
@@ -492,7 +587,28 @@ public sealed class GroupPlan
     /// <summary>The party was torn apart and meets here (null: it is together, or nobody noticed yet).</summary>
     internal (Vec4 Place, DateTime Until)? Rejoin { get; set; }
     internal DateTime NoRejoinBefore { get; set; }
+    internal DateTime RejoinAskedUtc { get; set; }
+    /// <summary>The time to meet does not run while one lies dead or shops, nobody walks to the meeting then. Two at the merchant and one dead for six minutes: "not together in time", and the
+    /// party set out for its trainers 950 yards apart, to be called back after five more (party H, main world, Dec 31, 2026, 15:36 to 15:47, FAULTS 343). After more than a minute the place is
+    /// chosen anew.</summary>
+    internal bool MeetsAnew(DateTime now)
+    {
+        var off = RejoinAskedUtc == default ? TimeSpan.Zero : now - RejoinAskedUtc;
+        RejoinAskedUtc = now;
+        if (Rejoin is not { } meeting || off.TotalSeconds <= 10) return false;   // cb:fold every tick
+        bool anew = off.TotalSeconds > 60;
+        Rejoin = anew ? null : (meeting.Place, meeting.Until + off);
+        if (anew) RejoinTurned = OneComes = false;   // cb:fold named by the caller
+        return anew;
+    }
     internal bool RejoinTurned { get; set; }
+    /// <summary>One of us is far away and comes to the others, who hunt on meanwhile.</summary>
+    internal bool OneComes { get; set; }
+    /// <summary>The road the one far away had left when its time was up last.</summary>
+    internal float RejoinRoad { get; set; } = float.MaxValue;
+    /// <summary>How far the farthest of us was from the meeting place when the time for it was given.</summary>
+    internal float RejoinGap { get; set; }
+    internal DateTime RejoinMovedUtc { get; set; }
 
     /// <summary>When the party last went back to a giver for whom: once an hour for each quest, whatever comes of it.</summary>
     internal Dictionary<int, DateTime> LateAsked { get; } = new();
@@ -561,6 +677,8 @@ public sealed class GroupPlan
         RetreatPending = false;
         RetreatUntil = null;
         PendingGrinderDefer = false;
+        TooStrong.Clear();
+        TooStrongQuest = 0;
         ClearVendorTarget();
         SetPhase(GroupPhase.Forming);
     }

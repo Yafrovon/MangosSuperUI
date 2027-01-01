@@ -86,7 +86,7 @@ This is a large project and nothing here is done by the standard I am aiming for
 | Weapon Forge and Armor Forge | **Working, but still being expanded.** They can clone Vanilla equipment, import any gear from TBC or WRATH, uvunwrapped & textured .glb weapons from the web, build item data, preview results, and generate client patches. Not every imported asset automatically looks or behaves like it was made for 1.12.1, as not every effect from TBC or WRATH can be rendered in the vanilla client. In those cases, a substitute 1.12 effect is used.|
 | Lootifiers | **Working.** ARPG, quest, and crafting variants use the same tier rules, with SuperUI-Core handling the parts that happen when an item is awarded or crafted. |
 | Retexture Engine | **Experimental.** Palette-based recoloring and tier variations work. It is not yet the general-purpose, art-directed retexturing system I eventually want. |
-| World Map | **Working.** I can browse the world, inspect spawns, resolve terrain height, and place game objects visually. |
+| World Map | **Working.** I can browse the world, inspect spawns, check terrain height, and drop into the 3D World Editor at any spot. |
 | 3D World Editor | **Experimental.** Terrain viewing, sculpting, WMO placement, patch generation, and rebuild paths exist. The complete edit-to-play loop still has gaps. |
 | Spell authoring | **Working, but limited.** I can build spells from understood source spells, change visuals, build rank chains, register trainers, and generate patches. Making a truly new spell family from nothing is still much harder than I want it to be. |
 | AI playerbots | **Working, but far from finished.** They level, quest, fight, travel, group, use real character state, and run dynamic combat rotations. Long-term autonomy and serious raid behavior still need a lot of work. |
@@ -133,7 +133,7 @@ It is the difference between knowing that I changed 400 items and knowing why th
 
 **Spells** - Search and edit server spell templates with DBC-resolved metadata, families, icons, durations, cast times, and ranges.
 
-**Game Objects** - Browse, clone, edit, delete, preview, and place game objects through the World Map and related tools.
+**Game Objects** - Browse, clone, edit, delete, and preview game object templates.
 
 **Loot Tuner** - Adjust loot rates in batches by quality, level, rank, instance, or other filters, compare the result against the baseline, and reset it.
 
@@ -177,13 +177,9 @@ At the moment, it is a palette and value transformation system. It is useful, bu
 
 ![Lootifier and Retexture Engine](Screenshots/lootifier-retexture.png)
 
-### Spell Creator and Spell Completer
+### Spell Completer
 
-There are now two spell-authoring paths.
-
-The original **browser Spell Creator** provides a guided wizard, workshop controls, experiments, previews, icon generation, rank chains, trainer registration, and patch output.
-
-**MSUIClient Creator Mode** starts the other route inside the client, where I can see and hear the spell while I work on it. When I am happy with the result, it sends the session to **Spell Completer** in MangosSuperUI.
+Spell authoring starts in **MSUIClient Creator Mode**, inside the client, where I can see and hear the spell while I work on it. When I am happy with the result, it sends the session to **Spell Completer** in MangosSuperUI.
 
 Spell Completer builds the spell rows, spellbook classification, rank chains, trainer wrappers, custom sounds, and patch content.
 
@@ -193,7 +189,7 @@ Can it take a known spell, recolor it, alter its emitters, give it a new identit
 
 ### World Map and 3D World Editor
 
-The **World Map** uses the client minimaps for continents, dungeons, and raids. It can display spawns, resolve terrain height from server map data, and place game objects with position and orientation controls.
+The **World Map** uses the client minimaps for continents, dungeons, and raids. It can display spawns and show terrain height from server map data. Click a point, or drag the horse onto the map, to open that spot in the 3D World Editor.
 
 The **3D World Editor** reads terrain and world assets from the user's client data and renders ADT terrain, textures, M2 doodads, and WMO buildings in the browser. It includes walk mode, spatial streaming, object placement, and terrain-editing paths that can generate the corresponding client and server artifacts.
 
@@ -457,7 +453,7 @@ MSUIClient/
 - Tag the MSUIClient and SuperUI-Core releases that work together.
 - Keep playing through quests, vendors, inventory, groups, combat, audio, animation, and instances, and fix what breaks.
 - Polish Weapon Forge, Armor Forge, and the unified item patch.
-- Polish the Spell Creator and Spell Completer workflow.
+- Polish the Spell Completer workflow.
 - Keep improving bot progression, grouping, economy, and long-horizon behavior.
 - Replace the old screenshots and finish the documentation across all three repositories.
 - Continue the painterly renderer work.

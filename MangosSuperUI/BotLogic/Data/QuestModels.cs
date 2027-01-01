@@ -25,10 +25,16 @@ public class QuestNode
     /// <summary>Hands out a lost thing once more while another quest runs ("Fire Sapta"). Torhoof asked for it 37 times with the thing in the bags
     /// (Dec 28, 2026, 20:32, FAULTS 164).</summary>
     public bool OnlyAReplacement => (SpecialFlags & 1) != 0 && PrevQuestId < 0 && Objectives.Length == 0 && ItemObjectives.Length == 0;
+    /// <summary>May be done again and again and brings neither experience nor a thing, a blessing at best. Party H ran for six of them (blood shards for Mangletooth, 889 and 5042 to 5046) for 50
+    /// minutes and had 1,000 experience in 40 (main world, Dec 31, 2026, 16:45 to 17:35, FAULTS 347).</summary>
+    public bool BringsNothing => RewXP <= 0 && (SpecialFlags & 1) != 0 && !MakesTheClass && RewItemId1 + RewItemId2 + RewItemId3 + RewItemId4 + RewChoiceItemId1 + RewChoiceItemId2 == 0;
     public bool TeachesSpell { get; set; }
     /// <summary>What makes a class whole: a demon, a stance, a form. Never too easy: a warlock of 13 had no demon at all, the quest for the first one was
     /// level 4 (Ravaris, Dec 28, 2026, FAULTS 154).</summary>
-    public bool MakesTheClass => ClassMask != 0 && (TeachesSpell || MinLevel >= 10);
+    public bool MakesTheClass => ClassMask != 0 && (TeachesSpell || MinLevel >= 10 && !GearOnly);
+    /// <summary>All that a class quest and what follows from it bring in the end is something to wear, or nothing: too easy one day, like any other quest. Party A was sent back three thousand yards
+    /// to Ironforge for "Mage-tastic Gizmonitor", an orb of level 10 for a mage of 23 (main world, Dec 30, 2026, 21:23, FAULTS 316).</summary>
+    public bool GearOnly { get; set; }
     public int QuestFlags { get; set; }
     public int SpecialFlags { get; set; }
     /// <summary>Seconds until the quest fails, 0 = no hurry.</summary>
@@ -50,6 +56,8 @@ public class QuestNode
 
     // ── Rewards ──
     public int RewXP { get; set; }
+    /// <summary>What handing it in brings at this level: all of it up to five levels above the quest, then a fifth less with each level, a tenth in the end.</summary>
+    public float XpAt(int level) => QuestLevel <= 0 || level <= QuestLevel + 5 ? RewXP : RewXP * Math.Max(0.1f, 1f - 0.2f * (level - QuestLevel - 5));
     public int RewMoney { get; set; }        // copper; negative = required money
 
     // Session 33: Reward item IDs (for frustration-abandon evaluation)
@@ -74,11 +82,13 @@ public class QuestNode
     public List<QuestNpcLocation> OtherGivers { get; } = new();
     private Dictionary<QuestNpcLocation, QuestNode>? _from;
 
-    /// <summary>This quest as the nearest of its givers has it. Always the same object for the same giver.</summary>
-    public QuestNode GivenNear((int Map, float X, float Y)? at)
+    /// <summary>This quest as the nearest of its givers has it. Always the same object for the same giver. <paramref name="us"/>: who we are, as in
+    /// QuestNpcLocation.HostileMask; an enemy is asked only when there is nobody else (the class quests of 10 and 20 have givers on both sides, FAULTS 199).</summary>
+    public QuestNode GivenNear((int Map, float X, float Y)? at, int us = 0)
     {
         if (OtherGivers.Count == 0 || at is not { } here || Giver == null) return this;
-        static double Far(QuestNpcLocation g, (int Map, float X, float Y) h) => g.Map != h.Map ? double.MaxValue : Math.Pow(g.X - h.X, 2) + Math.Pow(g.Y - h.Y, 2);
+        double Far(QuestNpcLocation g, (int Map, float X, float Y) h) =>
+            (g.HostileMask & us) != 0 ? double.MaxValue : g.Map != h.Map ? 1e12 : Math.Pow(g.X - h.X, 2) + Math.Pow(g.Y - h.Y, 2);
         var best = OtherGivers.MinBy(g => Far(g, here))!;
         if (Far(best, here) >= Far(Giver, here)) return this;
         lock (OtherGivers)
@@ -105,7 +115,10 @@ public class QuestNode
     /// <summary>Nothing to do but talk and carry. Until Dec 28, 2026 the Core finished every quest without a count at once, also those that
     /// ask for a mine to be explored; a character that lives by a player's rules has to do it (FAULTS 61).</summary>
     public bool TalkOnly(bool normalRules) => !HasObjectives && !(normalRules && NeedsEvent);
-    public bool CanBeDone(bool normalRules) => !normalRules || (!NeedsEvent || Deeds.Count > 0) && !Hurries;
+    public bool CanBeDone(bool normalRules) => !normalRules || (!NeedsEvent || Deeds.Count > 0) && !Hurries && !Escort;
+    /// <summary>Who gives it walks off as soon as it is taken (command 60 in its start script), and it fails when we do not keep beside him; nobody can do that yet. "The Defias Brotherhood"
+    /// (155) names a place on top of it, so it was taken for a walk: eight times, failed eight times, and party A flew back to Westfall for it (Dec 30, 2026, 09:32, FAULTS 281).</summary>
+    public bool Escort { get; set; }
     /// <summary>We gather several quests and do them in the order of the way, nobody runs for one of them. A mug of hot brew with 367 yards to go and
     /// five minutes of time went cold in the bags of a whole party, which then walked ten minutes back for the same mug (FAULTS 106).</summary>
     public bool Hurries => LimitSeconds is > 0 and < 1800;
@@ -114,7 +127,28 @@ public class QuestNode
         ItemObjectives.Select(i => i.BestDropSource is { Elite: true } s ? s.LevelMax : 0).DefaultIfEmpty(0).Max());
     /// <summary>One alone is no match for an elite until six levels above it (Weigh in SuiNormalWalk.inl). Vagash (elite, 11) beat a warrior and a
     /// mage of 11 and 12 eleven times out of eleven, and a rogue of 14 twice, with half his health left (Dec 28, 2026; FAULTS 116, 133).</summary>
-    public bool TooMuchAlone(int level, bool alone, bool normalRules) => normalRules && alone && EliteLevel > 0 && level < EliteLevel + 6;
+    public bool TooMuchAlone(int level, bool alone, bool normalRules) => normalRules && alone && (EliteLevel > 0 && level < EliteLevel + 6 || AmongElites > 0 && level < AmongElites + 10);
+    /// <summary>Level of the elites among whom the things of this quest lie, 0 = none: two or more within 30 yards of at least half the places. That is what lies before a
+    /// dungeon. One by one they are for somebody six levels above them, there they come in twos and fours: "Serpentbloom" before the Wailing Caverns cost Haldguard
+    /// (23) and Valgrim (20) six deaths in half an hour (main world, Dec 29, 2026, 21:58 to 22:23, FAULTS 257).</summary>
+    public int AmongElites => ItemObjectives.Where(i => i.OnlyInObjects).Select(i => i.AmongElites).DefaultIfEmpty(0).Max();
+    internal static int ElitesAround(IEnumerable<(int Map, float X, float Y, float Z)> places, IReadOnlyDictionary<(int, int, int), List<(float X, float Y, float Z, int Level)>> elites)
+    {
+        var found = new List<int>(); int all = 0;
+        foreach (var p in places)
+        {
+            all++;
+            var near = new List<int>(); var c = EliteCell(p.Map, p.X, p.Y);
+            for (int i = -1; i <= 1; i++)
+                for (int j = -1; j <= 1; j++)
+                    if (elites.TryGetValue((c.Item1, c.Item2 + i, c.Item3 + j), out var here))
+                        near.AddRange(here.Where(e => (e.X - p.X) * (e.X - p.X) + (e.Y - p.Y) * (e.Y - p.Y) <= 900f && MathF.Abs(e.Z - p.Z) <= 15f).Select(e => e.Level));
+            if (near.Count >= 2) found.Add(near.Max());
+        }
+        found.Sort();
+        return all > 0 && found.Count * 2 >= all ? found[found.Count / 2] : 0;
+    }
+    internal static (int, int, int) EliteCell(int map, float x, float y) => (map, (int)MathF.Floor(x / 30f), (int)MathF.Floor(y / 30f));
     /// <summary>What the giver hands out is carried, not looted: no creature drops it, and 678 deliveries were never taken (FAULTS 60).</summary>
     public static bool HandedOut(int itemId, int count, int srcItemId, int srcCount)
         => itemId > 0 && itemId == srcItemId && count <= Math.Max(1, srcCount);
@@ -239,6 +273,8 @@ public sealed class QuestDeed
     public int ObjectEntry { get; init; }
     /// <summary>The thing calls that creature at this place, and then it has to be beaten ("The Binding", FAULTS 156).</summary>
     public bool Calls { get; init; }
+    /// <summary>That creature is talked to, not beaten; the Core does it for whoever stands beside it (FAULTS 238).</summary>
+    public bool Talks { get; init; }
     public int Map { get; init; }
     public List<(float X, float Y, float Z)> Places { get; init; } = new();
 }
@@ -259,9 +295,15 @@ public class QuestItemReq
     // Which game objects provide this item (from gameobject_loot_template)
     public List<GameObjectDropSource> GoSources { get; set; } = new();
 
+    /// <summary>More kills than this for one's own share, and the creature is no source of the thing. "Search for Incendicite" wants ore out of veins; the stalkers of that cave carry it at 0.27 %, 2,200
+    /// kills for six pieces. Party A went there nine times in two days, 190 minutes for two pieces, and ten of the thirty carried the quest (main world, Dec 29 to 31, 2026, FAULTS 326). In the
+    /// whole world 12 quests ask for more than a thousand, five for 327 to 410, all others for less than 300. A chance of 0 is a share of a group, not none.</summary>
+    internal const int KillsAtMost = 300;
+    internal bool WorthKilling(ItemDropSource d) => d.DropChance == 0 || Count * 100f <= KillsAtMost * Math.Abs(d.DropChance);
+
     /// <summary>Best creature to grind for this item (highest drop chance with spawns).</summary>
     public ItemDropSource? BestDropSource => DropSources
-        .Where(d => d.SpawnCount > 0)
+        .Where(d => d.SpawnCount > 0 && WorthKilling(d))
         .OrderByDescending(d => Math.Abs(d.DropChance) * (d.Elite ? 0.3f : 1f))
         .ThenByDescending(d => d.SpawnCount)
         .FirstOrDefault();
@@ -283,6 +325,7 @@ public class QuestItemReq
 
     /// <summary>No creature carries it, but it lies in something that can be opened.</summary>
     public bool OnlyInObjects => BestDropSource == null && GoSources.Any(g => g.SpawnCount > 0);
+    public int AmongElites { get; set; }
 
     /// <summary>Best game object to interact with for this item (most spawns).</summary>
     public GameObjectDropSource? BestGoSource => GoSources
@@ -343,6 +386,9 @@ public class ItemDropSource
 /// </summary>
 public class QuestNpcLocation
 {
+    /// <summary>To which players this one is an enemy (1 all, 2 Alliance, 4 Horde). The quest itself does not say: those of Westfall are open to all races
+    /// in the data, and the undead of Tirisfal counted them as work for themselves (Dec 29, 2026, FAULTS 199).</summary>
+    public int HostileMask { get; set; }
     public int NpcEntry { get; set; }
     public string Name { get; set; } = "";
     public float X { get; set; }

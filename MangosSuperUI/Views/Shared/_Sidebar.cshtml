@@ -9,37 +9,31 @@
             : "";
     }
 
-    // Which group contains the active page? (used by JS to auto-expand)
+    // Which group contains the active page? Its pages are what the sidebar lists.
     string activeGroup = currentController.ToLower() switch
     {
         "home" or "console" or "players" or "accounts" or "realm" => "operations",
         "serverlogs" or "livelogs" or "config" => "server",
-        "worlds" or "changes" or "activity" => "state",
+        "worlds" or "worldpacks" or "changes" or "activity" => "state",
         "spells" or "spellcompleter" => "spells",
-        "patch" => currentAction.Equals("VisualLab", StringComparison.OrdinalIgnoreCase) ? "archive" : "spells",
-        "gameobjects" => "world",
-        "items" or "retextureengine" => "content",
+        "items" or "gameobjects" or "retextureengine" => "content",
         "loottuner" or "instances" or "lootifier" or "questlootifier" or "craftinglootifier" or "professiontuning" => "loot",
-        "worldeditor" or "worldmap" => "world",
-        "questatlas" => "quests",
-        "worldpacks" => "packs",
         "rates" => "rates",
         "database" or "functiongraph" or "sourcemap" => "data",
         "circuittrace" => "devtools",
         "weaponforge" or "armorforge" => "gamedev",
         "bots" or "chatsettings" => "bots",
         "wiki" => "wiki",
-        "armory" => "gameworld",
+        "worldmap" or "worldeditor" or "questatlas" or "armory" => "gameworld",
         "downloads" or "settings" => "superui",
-        _ => ""
+        _ => "operations"
     };
 
     // Which macro section contains that group?
     string activeSection = activeGroup switch
     {
         "operations" or "server" or "state" => "admin",
-        "content" or "loot" or "spells" or "rates" or "archive" => "tuning",
-        "world" or "quests" or "packs" => "worldbuilding",
+        "content" or "loot" or "spells" or "rates" => "tuning",
         "bots" => "aibots",
         "data" or "devtools" or "gamedev" => "devdata",
         "wiki" => "wiki",
@@ -47,28 +41,45 @@
         _ => "admin"
     };
 
-    // Macro sections. Ctl/Act is the fallback landing page for the tab;
+    // Top bar. Ctl/Act is the fallback landing page for the tab;
     // site.js upgrades each tab's href to the first visible page in the section.
     var macroSections = new[]
     {
-        new { Key = "admin",   Label = "Server Administration", Icon = "fa-server",   Sub = "Operations, players & server health", Ctl = "Home",      Act = "Index" },
-        new { Key = "tuning",  Label = "Gameplay Tuning",       Icon = "fa-sliders",  Sub = "Items, loot, spells & rates",         Ctl = "Items",     Act = "Index" },
-        new { Key = "worldbuilding", Label = "Worldbuilding",   Icon = "fa-map",      Sub = "World, quests & packs",               Ctl = "QuestAtlas", Act = "Index" },
-        new { Key = "aibots",  Label = "AI Bot Control",        Icon = "fa-robot",    Sub = "Fleet, brains & chat",                Ctl = "Bots",      Act = "Fleet" },
-        new { Key = "devdata", Label = "Data & Development",    Icon = "fa-database", Sub = "Database, source & tooling",          Ctl = "Database",  Act = "Index" },
-        new { Key = "wiki",    Label = "Wiki",                  Icon = "fa-book",     Sub = "Documentation",                       Ctl = "Wiki",      Act = "Index" },
-        new { Key = "superui", Label = "SuperUI",               Icon = "fa-toolbox",  Sub = "Armory, downloads & settings",                Ctl = "Downloads", Act = "Index" }
+        new { Key = "admin",   Label = "Server Administration", Icon = "fa-server",   Ctl = "Home",     Act = "Index" },
+        new { Key = "tuning",  Label = "Gameplay Tuning",       Icon = "fa-sliders",  Ctl = "Items",    Act = "Index" },
+        new { Key = "aibots",  Label = "AI Bot Control",        Icon = "fa-robot",    Ctl = "Bots",     Act = "Fleet" },
+        new { Key = "devdata", Label = "Data & Development",    Icon = "fa-database", Ctl = "Database", Act = "Index" },
+        new { Key = "wiki",    Label = "Wiki",                  Icon = "fa-book",     Ctl = "Wiki",     Act = "Index" },
+        new { Key = "superui", Label = "SuperUI",               Icon = "fa-toolbox",  Ctl = "WorldMap", Act = "Index" }
     };
 
-    var activeMeta = macroSections[0];
-    foreach (var s in macroSections)
+    // Second bar: the groups inside each section. Keep in step with SECTIONS and
+    // GROUP_META in site.js.
+    var navGroups = new[]
     {
-        if (s.Key == activeSection) { activeMeta = s; }
-    }
+        new { Key = "operations", Section = "admin",   Label = "Operations",       Icon = "fa-gauge",       Ctl = "Home",        Act = "Index" },
+        new { Key = "server",     Section = "admin",   Label = "Server",           Icon = "fa-server",      Ctl = "ServerLogs",  Act = "Index" },
+        new { Key = "state",      Section = "admin",   Label = "Worlds & History", Icon = "fa-layer-group", Ctl = "Worlds",      Act = "Index" },
+        new { Key = "content",    Section = "tuning",  Label = "Items & Objects",  Icon = "fa-box-open",    Ctl = "Items",       Act = "Index" },
+        new { Key = "loot",       Section = "tuning",  Label = "Loot",             Icon = "fa-dice-d20",    Ctl = "LootTuner",   Act = "Index" },
+        new { Key = "spells",     Section = "tuning",  Label = "Spells",           Icon = "fa-wand-sparkles", Ctl = "Spells",    Act = "Index" },
+        new { Key = "rates",      Section = "tuning",  Label = "Rates",            Icon = "fa-gauge-high",  Ctl = "Rates",       Act = "Experience" },
+        new { Key = "bots",       Section = "aibots",  Label = "Bots",             Icon = "fa-robot",       Ctl = "Bots",        Act = "Index" },
+        new { Key = "data",       Section = "devdata", Label = "Data",             Icon = "fa-database",    Ctl = "Database",    Act = "Index" },
+        new { Key = "devtools",   Section = "devdata", Label = "Bot Development",  Icon = "fa-code",        Ctl = "CircuitTrace", Act = "Index" },
+        new { Key = "gamedev",    Section = "devdata", Label = "Game Development", Icon = "fa-hammer",      Ctl = "WeaponForge", Act = "Index" },
+        new { Key = "wiki",       Section = "wiki",    Label = "Documentation",    Icon = "fa-book",        Ctl = "Wiki",        Act = "Index" },
+        new { Key = "gameworld",  Section = "superui", Label = "Gameworld",        Icon = "fa-globe",       Ctl = "WorldMap",    Act = "Index" },
+        new { Key = "superui",    Section = "superui", Label = "App",              Icon = "fa-toolbox",     Ctl = "Downloads",   Act = "Index" }
+    };
+
+    var activeMeta = macroSections.First(s => s.Key == activeSection);
+
+    string GroupClass(string group) => group == activeGroup ? "active-group" : "";
 }
 
-<!-- ========== Top Navigation (macro sections) ========== -->
-<nav class="topnav">
+<!-- ========== Top bar: sections ========== -->
+<nav class="topnav" aria-label="Sections">
     <button type="button" class="topnav-rail-toggle" id="sidebarRailToggle" title="Hide the sidebar" aria-label="Toggle sidebar">
         <i class="fa-solid fa-bars"></i>
     </button>
@@ -88,36 +99,40 @@
     </div>
 </nav>
 
+<!-- ========== Second bar: groups in the active section ========== -->
+<nav class="subnav" aria-label="@activeMeta.Label">
+    <div class="subnav-head">
+        <i class="fa-solid @activeMeta.Icon"></i>
+        <span>@activeMeta.Label</span>
+    </div>
+    <div class="subnav-groups" id="subNavGroups">
+        @foreach (var g in navGroups.Where(g => g.Section == activeSection))
+        {
+            <a class="subnav-tab @(g.Key == activeGroup ? "active" : "")"
+               data-group="@g.Key"
+               asp-controller="@g.Ctl" asp-action="@g.Act">
+                <i class="fa-solid @g.Icon"></i>
+                <span>@g.Label</span>
+            </a>
+        }
+    </div>
+</nav>
+
 <aside class="sidebar">
-    <!-- Active section header -->
-    <div class="sidebar-head" id="sidebarHead">
+    <div class="sidebar-head">
         <img class="sidebar-logo" src="~/favicon.png" alt="MangosSuperUI" />
-        <div class="sidebar-head-row">
-            <i class="fa-solid @activeMeta.Icon"></i>
-            <div class="sidebar-head-text">
-                <span class="sidebar-head-title">@activeMeta.Label</span>
-                <span class="sidebar-head-sub">@activeMeta.Sub</span>
-            </div>
-        </div>
     </div>
 
-    <!-- Lander (shown when all groups in this section are collapsed) -->
-    <div class="sidebar-lander" id="sidebarLander">
-        <i class="fa-solid fa-hand-pointer"></i>
-        <span>Open a group below to navigate</span>
-    </div>
-
-    <!-- Navigation groups (ordered by JS from localStorage; only the active section's groups are shown) -->
+    <!-- Every group is rendered (site.js reads their links); only the active one shows -->
     <div class="sidebar-groups" id="sidebarGroups" data-active-group="@activeGroup" data-active-section="@activeSection">
 
         <!-- ========== Server Administration ========== -->
         <!-- Operations -->
-        <div class="sidebar-section" data-group="operations" data-section="admin">
-            <div class="sidebar-section-title" data-toggle-group="operations">
+        <div class="sidebar-section @GroupClass("operations")" data-group="operations" data-section="admin">
+            <div class="sidebar-section-title">
                 <span>Operations</span>
-                <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
             </div>
-            <ul class="sidebar-nav sidebar-nav-collapsible">
+            <ul class="sidebar-nav">
                 <li class="sidebar-nav-item" data-nav-key="home">
                     <a asp-controller="Home" asp-action="Index" class="@NavClass("Home")">
                         <i class="fa-solid fa-gauge"></i>
@@ -152,12 +167,11 @@
         </div>
 
         <!-- Server -->
-        <div class="sidebar-section" data-group="server" data-section="admin">
-            <div class="sidebar-section-title" data-toggle-group="server">
+        <div class="sidebar-section @GroupClass("server")" data-group="server" data-section="admin">
+            <div class="sidebar-section-title">
                 <span>Server</span>
-                <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
             </div>
-            <ul class="sidebar-nav sidebar-nav-collapsible">
+            <ul class="sidebar-nav">
                 <li class="sidebar-nav-item" data-nav-key="serverlogs">
                     <a asp-controller="ServerLogs" asp-action="Index" class="@NavClass("ServerLogs")">
                         <i class="fa-solid fa-file-lines"></i>
@@ -180,16 +194,21 @@
         </div>
 
         <!-- Worlds & History -->
-        <div class="sidebar-section" data-group="state" data-section="admin">
-            <div class="sidebar-section-title" data-toggle-group="state">
+        <div class="sidebar-section @GroupClass("state")" data-group="state" data-section="admin">
+            <div class="sidebar-section-title">
                 <span>Worlds &amp; History</span>
-                <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
             </div>
-            <ul class="sidebar-nav sidebar-nav-collapsible">
+            <ul class="sidebar-nav">
                 <li class="sidebar-nav-item" data-nav-key="worlds">
                     <a asp-controller="Worlds" asp-action="Index" class="@NavClass("Worlds")">
                         <i class="fa-solid fa-layer-group"></i>
                         World State
+                    </a>
+                </li>
+                <li class="sidebar-nav-item" data-nav-key="worldpacks">
+                    <a asp-controller="WorldPacks" asp-action="Index" class="@NavClass("WorldPacks")">
+                        <i class="fa-solid fa-box-archive"></i>
+                        World Packs
                     </a>
                 </li>
                 <li class="sidebar-nav-item" data-nav-key="changes">
@@ -209,16 +228,21 @@
 
         <!-- ========== Gameplay Tuning ========== -->
         <!-- Items -->
-        <div class="sidebar-section" data-group="content" data-section="tuning">
-            <div class="sidebar-section-title" data-toggle-group="content">
-                <span>Items</span>
-                <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
+        <div class="sidebar-section @GroupClass("content")" data-group="content" data-section="tuning">
+            <div class="sidebar-section-title">
+                <span>Items &amp; Objects</span>
             </div>
-            <ul class="sidebar-nav sidebar-nav-collapsible">
+            <ul class="sidebar-nav">
                 <li class="sidebar-nav-item" data-nav-key="items">
                     <a asp-controller="Items" asp-action="Index" class="@NavClass("Items")">
                         <i class="fa-solid fa-box-open"></i>
                         Items
+                    </a>
+                </li>
+                <li class="sidebar-nav-item" data-nav-key="gameobjects">
+                    <a asp-controller="GameObjects" asp-action="Index" class="@NavClass("GameObjects")">
+                        <i class="fa-solid fa-cubes"></i>
+                        Game Objects
                     </a>
                 </li>
                 <li class="sidebar-nav-item" data-nav-key="retextureengine">
@@ -231,12 +255,11 @@
         </div>
 
         <!-- Loot -->
-        <div class="sidebar-section" data-group="loot" data-section="tuning">
-            <div class="sidebar-section-title" data-toggle-group="loot">
+        <div class="sidebar-section @GroupClass("loot")" data-group="loot" data-section="tuning">
+            <div class="sidebar-section-title">
                 <span>Loot</span>
-                <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
             </div>
-            <ul class="sidebar-nav sidebar-nav-collapsible">
+            <ul class="sidebar-nav">
                 <li class="sidebar-nav-item" data-nav-key="loottuner">
                     <a asp-controller="LootTuner" asp-action="Index" class="@NavClass("LootTuner")">
                         <i class="fa-solid fa-dice-d20"></i>
@@ -277,22 +300,15 @@
         </div>
 
         <!-- Spells -->
-        <div class="sidebar-section" data-group="spells" data-section="tuning">
-            <div class="sidebar-section-title" data-toggle-group="spells">
+        <div class="sidebar-section @GroupClass("spells")" data-group="spells" data-section="tuning">
+            <div class="sidebar-section-title">
                 <span>Spells</span>
-                <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
             </div>
-            <ul class="sidebar-nav sidebar-nav-collapsible">
+            <ul class="sidebar-nav">
                 <li class="sidebar-nav-item" data-nav-key="spells">
                     <a asp-controller="Spells" asp-action="Index" class="@NavClass("Spells")">
                         <i class="fa-solid fa-book-open"></i>
                         Spell Editor
-                    </a>
-                </li>
-                <li class="sidebar-nav-item" data-nav-key="patch">
-                    <a asp-controller="Patch" asp-action="Index" class="@(currentController.Equals("Patch", StringComparison.OrdinalIgnoreCase) && !currentAction.Equals("VisualLab", StringComparison.OrdinalIgnoreCase) ? "active" : "")">
-                        <i class="fa-solid fa-wand-sparkles"></i>
-                        Spell Creator
                     </a>
                 </li>
                 <li class="sidebar-nav-item" data-nav-key="spellcompleter">
@@ -304,73 +320,12 @@
             </ul>
         </div>
 
-        <!-- Quests (Worldbuilding) -->
-        <div class="sidebar-section" data-group="quests" data-section="worldbuilding">
-            <div class="sidebar-section-title" data-toggle-group="quests">
-                <span>Quests</span>
-                <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
-            </div>
-            <ul class="sidebar-nav sidebar-nav-collapsible">
-                <li class="sidebar-nav-item" data-nav-key="questatlas">
-                    <a asp-controller="QuestAtlas" asp-action="Index" class="@NavClass("QuestAtlas")">
-                        <i class="fa-solid fa-chess-board"></i>
-                        Quest Atlas
-                    </a>
-                </li>
-            </ul>
-        </div>
-
-        <!-- World & Maps (Worldbuilding) -->
-        <div class="sidebar-section" data-group="world" data-section="worldbuilding">
-            <div class="sidebar-section-title" data-toggle-group="world">
-                <span>World &amp; Maps</span>
-                <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
-            </div>
-            <ul class="sidebar-nav sidebar-nav-collapsible">
-                <li class="sidebar-nav-item" data-nav-key="worldmap">
-                    <a asp-controller="WorldMap" asp-action="Index" class="@NavClass("WorldMap")">
-                        <i class="fa-solid fa-map-location-dot"></i>
-                        World Map
-                    </a>
-                </li>
-                <li class="sidebar-nav-item" data-nav-key="worldeditor">
-                    <a asp-controller="WorldEditor" asp-action="Index" class="@NavClass("WorldEditor")">
-                        <i class="fa-solid fa-mountain-sun"></i>
-                        3D World Editor
-                    </a>
-                </li>
-                <li class="sidebar-nav-item" data-nav-key="gameobjects">
-                    <a asp-controller="GameObjects" asp-action="Index" class="@NavClass("GameObjects")">
-                        <i class="fa-solid fa-cubes"></i>
-                        Game Objects
-                    </a>
-                </li>
-            </ul>
-        </div>
-
-        <!-- World Packs (Worldbuilding) -->
-        <div class="sidebar-section" data-group="packs" data-section="worldbuilding">
-            <div class="sidebar-section-title" data-toggle-group="packs">
-                <span>World Packs</span>
-                <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
-            </div>
-            <ul class="sidebar-nav sidebar-nav-collapsible">
-                <li class="sidebar-nav-item" data-nav-key="worldpacks">
-                    <a asp-controller="WorldPacks" asp-action="Index" class="@NavClass("WorldPacks")">
-                        <i class="fa-solid fa-box-archive"></i>
-                        Packs &amp; overrides
-                    </a>
-                </li>
-            </ul>
-        </div>
-
         <!-- Rates (XP / reputation / honor multipliers) -->
-        <div class="sidebar-section" data-group="rates" data-section="tuning">
-            <div class="sidebar-section-title" data-toggle-group="rates">
+        <div class="sidebar-section @GroupClass("rates")" data-group="rates" data-section="tuning">
+            <div class="sidebar-section-title">
                 <span>Rates</span>
-                <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
             </div>
-            <ul class="sidebar-nav sidebar-nav-collapsible">
+            <ul class="sidebar-nav">
                 <li class="sidebar-nav-item" data-nav-key="rates-xp">
                     <a asp-controller="Rates" asp-action="Experience" class="@(currentController.Equals("Rates", StringComparison.OrdinalIgnoreCase) && (currentAction.Equals("Experience", StringComparison.OrdinalIgnoreCase) || currentAction.Equals("Index", StringComparison.OrdinalIgnoreCase)) ? "active" : "")">
                         <i class="fa-solid fa-arrow-trend-up"></i>
@@ -392,30 +347,13 @@
             </ul>
         </div>
 
-        <!-- Archive (collapsed by default) -->
-        <div class="sidebar-section" data-group="archive" data-section="tuning" data-default-collapsed="true">
-            <div class="sidebar-section-title" data-toggle-group="archive">
-                <span>Archive</span>
-                <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
-            </div>
-            <ul class="sidebar-nav sidebar-nav-collapsible">
-                <li class="sidebar-nav-item" data-nav-key="visuallab">
-                    <a asp-controller="Patch" asp-action="VisualLab" class="@(currentController.Equals("Patch", StringComparison.OrdinalIgnoreCase) && currentAction.Equals("VisualLab", StringComparison.OrdinalIgnoreCase) ? "active" : "")">
-                        <i class="fa-solid fa-cube"></i>
-                        Spell Visualizer
-                    </a>
-                </li>
-            </ul>
-        </div>
-
         <!-- ========== AI Bot Control ========== -->
         <!-- Bots -->
-        <div class="sidebar-section" data-group="bots" data-section="aibots">
-            <div class="sidebar-section-title" data-toggle-group="bots">
+        <div class="sidebar-section @GroupClass("bots")" data-group="bots" data-section="aibots">
+            <div class="sidebar-section-title">
                 <span>Bots</span>
-                <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
             </div>
-            <ul class="sidebar-nav sidebar-nav-collapsible">
+            <ul class="sidebar-nav">
                 <li class="sidebar-nav-item" data-nav-key="bots-dashboard">
                     <a asp-controller="Bots" asp-action="Index" class="@(currentController.Equals("Bots", StringComparison.OrdinalIgnoreCase) && !currentAction.Equals("Fleet", StringComparison.OrdinalIgnoreCase) && !currentAction.Equals("Map", StringComparison.OrdinalIgnoreCase) ? "active" : "")">
                         <i class="fa-solid fa-robot"></i>
@@ -451,12 +389,11 @@
 
         <!-- ========== Data & Development ========== -->
         <!-- Data -->
-        <div class="sidebar-section" data-group="data" data-section="devdata">
-            <div class="sidebar-section-title" data-toggle-group="data">
+        <div class="sidebar-section @GroupClass("data")" data-group="data" data-section="devdata">
+            <div class="sidebar-section-title">
                 <span>Data</span>
-                <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
             </div>
-            <ul class="sidebar-nav sidebar-nav-collapsible">
+            <ul class="sidebar-nav">
                 <li class="sidebar-nav-item" data-nav-key="database">
                     <a asp-controller="Database" asp-action="Index" class="@NavClass("Database")">
                         <i class="fa-solid fa-database"></i>
@@ -473,12 +410,11 @@
         </div>
 
         <!-- Bot Development -->
-        <div class="sidebar-section" data-group="devtools" data-section="devdata">
-            <div class="sidebar-section-title" data-toggle-group="devtools">
+        <div class="sidebar-section @GroupClass("devtools")" data-group="devtools" data-section="devdata">
+            <div class="sidebar-section-title">
                 <span>Bot Development</span>
-                <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
             </div>
-            <ul class="sidebar-nav sidebar-nav-collapsible">
+            <ul class="sidebar-nav">
                 <li class="sidebar-nav-item" data-nav-key="circuittrace">
                     <a asp-controller="CircuitTrace" asp-action="Index" class="@NavClass("CircuitTrace")">
                         <i class="fa-solid fa-microchip"></i>
@@ -489,12 +425,11 @@
         </div>
 
         <!-- Game Development -->
-        <div class="sidebar-section" data-group="gamedev" data-section="devdata">
-            <div class="sidebar-section-title" data-toggle-group="gamedev">
+        <div class="sidebar-section @GroupClass("gamedev")" data-group="gamedev" data-section="devdata">
+            <div class="sidebar-section-title">
                 <span>Game Development</span>
-                <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
             </div>
-            <ul class="sidebar-nav sidebar-nav-collapsible">
+            <ul class="sidebar-nav">
                 <li class="sidebar-nav-item" data-nav-key="weaponforge">
                     <a asp-controller="WeaponForge" asp-action="Index" class="@NavClass("WeaponForge")">
                         <i class="fa-solid fa-hammer"></i>
@@ -512,12 +447,11 @@
 
         <!-- ========== Wiki ========== -->
         <!-- Documentation -->
-        <div class="sidebar-section" data-group="wiki" data-section="wiki">
-            <div class="sidebar-section-title" data-toggle-group="wiki">
+        <div class="sidebar-section @GroupClass("wiki")" data-group="wiki" data-section="wiki">
+            <div class="sidebar-section-title">
                 <span>Documentation</span>
-                <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
             </div>
-            <ul class="sidebar-nav sidebar-nav-collapsible">
+            <ul class="sidebar-nav">
                 <li class="sidebar-nav-item" data-nav-key="wiki-code">
                     <a asp-controller="Wiki" asp-action="Index" class="@(currentController.Equals("Wiki", StringComparison.OrdinalIgnoreCase) && currentAction.Equals("Index", StringComparison.OrdinalIgnoreCase) ? "active" : "")">
                         <i class="fa-solid fa-book"></i>
@@ -535,12 +469,29 @@
 
         <!-- ========== SuperUI ========== -->
         <!-- App -->
-        <div class="sidebar-section" data-group="gameworld" data-section="superui">
-            <div class="sidebar-section-title" data-toggle-group="gameworld">
+        <div class="sidebar-section @GroupClass("gameworld")" data-group="gameworld" data-section="superui">
+            <div class="sidebar-section-title">
                 <span>Gameworld</span>
-                <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
             </div>
-            <ul class="sidebar-nav sidebar-nav-collapsible">
+            <ul class="sidebar-nav">
+                <li class="sidebar-nav-item" data-nav-key="worldmap">
+                    <a asp-controller="WorldMap" asp-action="Index" class="@NavClass("WorldMap")">
+                        <i class="fa-solid fa-map-location-dot"></i>
+                        World Map
+                    </a>
+                </li>
+                <li class="sidebar-nav-item" data-nav-key="worldeditor">
+                    <a asp-controller="WorldEditor" asp-action="Index" class="@NavClass("WorldEditor")">
+                        <i class="fa-solid fa-mountain-sun"></i>
+                        3D World Editor
+                    </a>
+                </li>
+                <li class="sidebar-nav-item" data-nav-key="questatlas">
+                    <a asp-controller="QuestAtlas" asp-action="Index" class="@NavClass("QuestAtlas")">
+                        <i class="fa-solid fa-chess-board"></i>
+                        Quest Atlas
+                    </a>
+                </li>
                 <li class="sidebar-nav-item" data-nav-key="armory">
                     <a asp-controller="Armory" asp-action="Index" class="@NavClass("Armory")">
                         <i class="fa-solid fa-shield-halved"></i>
@@ -550,12 +501,11 @@
             </ul>
         </div>
 
-        <div class="sidebar-section" data-group="superui" data-section="superui">
-            <div class="sidebar-section-title" data-toggle-group="superui">
+        <div class="sidebar-section @GroupClass("superui")" data-group="superui" data-section="superui">
+            <div class="sidebar-section-title">
                 <span>App</span>
-                <i class="fa-solid fa-chevron-right sidebar-chevron"></i>
             </div>
-            <ul class="sidebar-nav sidebar-nav-collapsible">
+            <ul class="sidebar-nav">
                 <li class="sidebar-nav-item" data-nav-key="downloads-page">
                     <a asp-controller="Downloads" asp-action="Index" class="@NavClass("Downloads")">
                         <i class="fa-solid fa-download"></i>
@@ -579,7 +529,7 @@
     <div class="sidebar-footer">
         <ul class="sidebar-nav">
             <li class="sidebar-nav-item">
-                <button class="sidebar-customize-btn" id="btnOpenCustomize" title="Customize sidebar order & theme">
+                <button class="sidebar-customize-btn" id="btnOpenCustomize" title="Customize navigation order & theme">
                     <i class="fa-solid fa-palette"></i>
                     Customize
                 </button>
@@ -613,7 +563,7 @@
 
         <!-- Tab: Visibility -->
         <div class="customize-body customize-tab-content" data-tab-content="visibility">
-            <p class="customize-hint">Toggle sidebar groups on or off. Hidden groups won't appear under their section. The group containing the current page is always visible.</p>
+            <p class="customize-hint">Toggle groups on or off. Hidden groups won't appear in the second bar. The group containing the current page is always visible.</p>
             <div id="visibilityList">
                 <!-- Populated by JS -->
             </div>

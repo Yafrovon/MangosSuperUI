@@ -41,6 +41,7 @@ public sealed class BotExecutor
     // 120s grind liveness window. Tunable; must comfortably exceed mob respawn (Echo
     // Ridge workers = 180s, but pass-2 'kill anything' keeps the gap far under this).
     private static readonly TimeSpan ObjectiveKillGrace = TimeSpan.FromSeconds(120);
+    internal static readonly TimeSpan ShipGrace = TimeSpan.FromMinutes(10);   // the wait on a pier and the way on from the other one
 
     // Premature-arrival guard (npc_not_found fix). Exact cbt matching is the structural stale-ack
     // defense; this remains as a secondary semantic check against a core falsely reporting success for
@@ -159,7 +160,7 @@ public sealed class BotExecutor
         {
             CircuitTrace.Hit(ctx.Guid, "issue: MOVE_TO destination captured");
             moveTgt = ExtractTarget(cmd);
-            if (moveTgt != null) ctx.Target = moveTgt;   // cb:fold outcome carried by the capture probe
+            if (moveTgt != null) { ctx.Target = moveTgt; ctx.WalkBegins(moveTgt.Value); }   // cb:fold outcome carried by the capture probe
         }
         CircuitTrace.Hit(ctx.Guid, "issue: WAIT armed with correlation", correlationId);
         CircuitTrace.HitNote(ctx.Guid, "issue: WAIT armed + command sent", cmd.Type);
@@ -327,6 +328,7 @@ public sealed class BotExecutor
         {
             case "KILL":
                 CircuitTrace.Hit(ctx.Guid, "event: KILL received", evt.CreatureEntry);
+                if (ctx.NormalRules && DungeonBook.Knows(ctx.MapId)) ctx.DungeonKills.Enqueue(evt.CreatureEntry);
                 KillCreditKind credit = ClassifyKillCredit(
                     evt.KillConfirmed, _safety.IsRealKill(evt.CreatureEntry, ctx.Level));
                 if (credit == KillCreditKind.Unconfirmed)
@@ -340,6 +342,7 @@ public sealed class BotExecutor
                 {
                     CircuitTrace.Hit(ctx.Guid, "event: real kill, progress stamped");
                     ctx.LastKillUtc = DateTime.UtcNow;
+                    if (ctx.NormalRules) ctx.NoteKill(evt.CreatureEntry, ctx.LastKillUtc);   // cb:fold named by the line above
                     ctx.MarkProgress();
                     ctx.OnGrindProgress();   // a real kill: clear the fail streak + dead-cell history
                     // A no-WAIT coordinator objective has no MOVE_TO arrival ack. A real kill is its
@@ -363,7 +366,7 @@ public sealed class BotExecutor
                     if (ctx.Pending is { } objWait && (objWait.CommandType == "SET_TASK" || objWait.IsObjectiveGrind))
                     {
                         CircuitTrace.Hit(ctx.Guid, "event: objective-grind deadline pushed by kill");
-                        objWait.DeadlineUtc = DateTime.UtcNow + ObjectiveKillGrace;
+                        objWait.DeadlineUtc = AfterAKill(ctx, objWait, DateTime.UtcNow);
                     }
                 }
                 else
@@ -372,6 +375,13 @@ public sealed class BotExecutor
                     _logger.LogDebug("[EXEC] {Name} trash kill entry={Entry} (critter/grey) — not progress",
                         ctx.Name, evt.CreatureEntry);
                 }
+                break;
+            case "WORLD_FOOTING" when evt.Data?.StartsWith("phase=ship_", StringComparison.Ordinal) == true:
+                // On the pier or aboard: ships come every five minutes, and standing there is no standing still (FAULTS 168).
+                CircuitTrace.Hit(ctx.Guid, "event: a ship is part of the journey, deadline pushed");
+                ctx.MarkProgress();
+                ctx.ObserveRide(evt.Data, DateTime.UtcNow);
+                if (ctx.Pending is { CommandType: "MOVE_TO" } sail && sail.DeadlineUtc < DateTime.UtcNow + ShipGrace) sail.DeadlineUtc = DateTime.UtcNow + ShipGrace;
                 break;
             case "QUEST_UPDATE":
                 CircuitTrace.Hit(ctx.Guid, "event: quest advance stamped");
@@ -516,6 +526,7 @@ public sealed class BotExecutor
                         Dest = dead,
                         DangerLevel = 0,
                         QuestId = null,
+                        Prey = gb.TryGetValue("entry", out var prey) && int.TryParse(prey, out int hunted) ? hunted : 0,
                         Utc = DateTime.UtcNow
                     };
                     // This handback belongs to an unacked/no-WAIT grind. Never
@@ -582,6 +593,35 @@ public sealed class BotExecutor
             return true;
         }
 
+        // Before anything below returns: an order without a wait is answered further down and left at once, so the party never heard that its objective lay
+        // behind a mak'rura of 19, and five asked 1,339 times in eight minutes (Dec 28, 2026, 23:03, FAULTS 171).
+        if (evt.EventType is "NO_WAY" or "PATH_UNSAFE")
+        {
+            var way = ParsePipe(evt.Data);
+            CircuitTrace.HitNote(ctx.Guid, "event: no way, or a deadly one", evt.Data ?? "");
+            if (way.TryGetValue("dest_x", out var nx) && way.TryGetValue("dest_y", out var ny))
+            {
+                var there = (ParseF(nx), ParseF(ny), DateTime.UtcNow);
+                if (evt.EventType == "NO_WAY") ctx.NoWayTo = there; else ctx.DeadlyWayTo = there;   // cb:fold the note above says which
+                if (evt.EventType == "NO_WAY" && way.TryGetValue("shut", out var shut) && shut == "1") ctx.ShutPlace = there;   // cb:fold as above
+                if (evt.EventType == "PATH_UNSAFE" && way.TryGetValue("unsafe_x", out var ux) && way.TryGetValue("unsafe_y", out var uy)
+                    && Math.Pow(ParseF(ux) - there.Item1, 2) + Math.Pow(ParseF(uy) - there.Item2, 2) <= 40.0 * 40.0) ctx.DeadlyPlace = there;   // cb:fold the note above carries both places
+            }
+            // Its own errand, not the party's: nobody else gives that one up. Keldvale and Aeramar walked from Stonetalon towards the smiths of Thunder Bluff behind the
+            // mountains, onto a ledge, the others after them (main world, Dec 29, 2026, 23:18, FAULTS 258).
+            if (evt.EventType == "NO_WAY" && pending != null && OnItsOwnErrand(ctx, pending, evt.CorrelationId))
+            {
+                CircuitTrace.HitNote(ctx.Guid, "event: no way for one of a party on its own errand, given up", pending.CommandType);
+                return Negate(ctx, pending, new BotEvent { BridgeSessionId = evt.BridgeSessionId, CorrelationId = evt.CorrelationId, EventType = "MOVE_FAILED", Data = evt.Data + "|reason=no_way" });
+            }
+        }
+        else if (ctx.NormalRules && evt.EventType == "MOVE_FAILED" && evt.Data is { } lost && lost.Contains("reason=no_path"))
+        {
+            // "Isolated" as well: the Core says so of a way that begins with a drop too. Party H stood above a cave and asked 93 times in five minutes (main world,
+            // Dec 30, 2026, 01:34, FAULTS 256). Whoever really stands on an island loses nothing: only a trip of the party ends by this, and only if two say it.
+            var way = ParsePipe(lost);
+            if (way.TryGetValue("dest_x", out var lx) && way.TryGetValue("dest_y", out var ly)) ctx.NoPathAgain(ParseF(lx), ParseF(ly), DateTime.UtcNow);
+        }
         if (pending == null
             && evt.EventType.Equals("PATH_UNSAFE", StringComparison.OrdinalIgnoreCase))
         {
@@ -644,16 +684,6 @@ public sealed class BotExecutor
         {
             CircuitTrace.HitNote(ctx.Guid, "event: a step in the dungeon reported", evt.Data ?? "");
             ctx.DungeonReport = evt.Data;
-        }
-        if (evt.EventType is "NO_WAY" or "PATH_UNSAFE")
-        {
-            var way = ParsePipe(evt.Data);
-            CircuitTrace.HitNote(ctx.Guid, "event: no way, or a deadly one", evt.Data ?? "");
-            if (way.TryGetValue("dest_x", out var nx) && way.TryGetValue("dest_y", out var ny))
-            {
-                var there = (ParseF(nx), ParseF(ny), DateTime.UtcNow);
-                if (evt.EventType == "NO_WAY") ctx.NoWayTo = there; else ctx.DeadlyWayTo = there;   // cb:fold the note above says which
-            }
         }
         if (evt.EventType == "CORPSE_RUN")
             CircuitTrace.HitNote(ctx.Guid, "event: the way back from death reported", evt.Data ?? "");
@@ -877,6 +907,9 @@ public sealed class BotExecutor
             CircuitTrace.Hit(ctx.Guid, "event: quest rewarded, completion stamped durable", rewardedId);
             rid.CompletedQuestIds.Add(rewardedId);
             rid.QuestDeferralCounts.Remove(rewardedId);
+            rid.Beaten.Remove(rewardedId);
+            rid.Defeats.Remove(rewardedId);
+            rid.GivenUp.Remove(rewardedId);
             rid.QuestOverflowGrinds.Remove(rewardedId);
             rid.QuestFailStreak.Remove(rewardedId);
             _logger.LogInformation("[EXEC] {Name} quest {Id} rewarded — CompletedQuestIds stamped (ack-driven)",
@@ -907,6 +940,18 @@ public sealed class BotExecutor
     // ------------------------------------------------------------------------
     // Negative-ack: a failure event that negates the matching WAIT (§3.5b).
     // ------------------------------------------------------------------------
+    /// <summary>Two minutes more after a kill. On the way, far before the goal, never less than there was: a wolf by the road made two minutes of eight, and the
+    /// quest was put aside with half the way to go (main world, Dec 30, 2026, FAULTS 263).</summary>
+    internal static DateTime AfterAKill(BotContext ctx, Outstanding wait, DateTime now)
+    {
+        var next = now + ObjectiveKillGrace;
+        return ctx.NormalRules && wait.CommandType == "MOVE_TO" && ctx.DistToTarget > 150f && next < wait.DeadlineUtc ? wait.DeadlineUtc : next;
+    }
+
+    internal static bool OnItsOwnErrand(BotContext ctx, Outstanding pending, long? correlation)
+        => ctx.NormalRules && !ctx.Dead && ctx.Identity is { IsGrouped: true } && ctx.Goal is Goal.Maintenance or Goal.Vendoring or Goal.Training
+           && pending.CommandType == "MOVE_TO" && correlation == pending.CorrelationId;
+
     private bool Negate(BotContext ctx, Outstanding pending, BotEvent evt)
     {
         if (!ctx.TryClearPending(pending))
@@ -948,9 +993,16 @@ public sealed class BotExecutor
 
         int danger = kv.TryGetValue("danger_level", out var dls) && int.TryParse(dls, out var dl) ? dl : 0;
         int? qid = kv.TryGetValue("quest_id", out var qs) && int.TryParse(qs, out var q) ? q : null;
+        Vec4? npcAt = kv.TryGetValue("at_x", out var ax) && kv.TryGetValue("at_y", out var ay) && kv.TryGetValue("at_z", out var az) ? new Vec4(ParseF(ax), ParseF(ay), ParseF(az), ctx.MapId) : null;
+        if (npcAt is { } stroller && kv.TryGetValue("npc_entry", out var ns) && int.TryParse(ns, out var strolls))
+        {
+            CircuitTrace.Hit(ctx.Guid, "negate: the giver walks a round, seen elsewhere", strolls);
+            Strollers.Saw(strolls, stroller, DateTime.UtcNow);
+        }
 
         ctx.Failure = new WaitFailure
         {
+            NpcAt = npcAt,
             // Preserve the established self-healing handback contract: planners
             // recognize GRIND/no_target regardless of whether the owned task was
             // originally adopted through MOVE_TO or SET_TASK.
@@ -960,8 +1012,19 @@ public sealed class BotExecutor
             DangerLevel = danger,
             QuestId = qid,
             StartIsolated = kv.TryGetValue("start_isolated", out var isoS) && isoS == "1",   // [FINDING_020]
+            Shut = reason == "no_way" && kv.TryGetValue("shut", out var shutS) && shutS == "1",
+            Pier = kv.TryGetValue("pier_x", out var px) && kv.TryGetValue("pier_y", out var py) && kv.TryGetValue("pier_z", out var pz) && (ParseF(px) != 0 || ParseF(py) != 0)
+                ? new Vec4(ParseF(px), ParseF(py), ParseF(pz), ctx.MapId) : null,
             Utc = DateTime.UtcNow
         };
+
+        // One of a party: its own planner never sees the refusal, and the first quest on a giver's list was asked for 121 times in two minutes by each of
+        // five, while the one they had come for stood second (main world, Dec 29, 2026, 18:20, FAULTS 246).
+        if (qid is int no && reason == "requirements_not_met" && ctx.NormalRules && ctx.Identity is { IsGrouped: true } asked && !ctx.QuestLog.ContainsKey(no))
+        {
+            CircuitTrace.Hit(ctx.Guid, "negate: the giver refused one of a party, not asked again for a while", no);
+            asked.DeferQuest(no, asked.AskAgainIn(no));
+        }
 
         CircuitTrace.HitNote(ctx.Guid, "negate: failure stamped, WAIT cleared", reason);
         _logger.LogDebug("[EXEC] {Name} WAIT negated: {Cmd} ← {Evt} reason={Reason}",

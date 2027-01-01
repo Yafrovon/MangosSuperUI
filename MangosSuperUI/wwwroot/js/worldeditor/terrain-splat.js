@@ -22,6 +22,7 @@
 //     tile draws in one call with a dynamic layer index.
 //   - Every chunk's three alpha masks pack into one 1024x1024 texture
 //     (16x16 chunks x 64x64 texels): R = layer 1, G = layer 2, B = layer 3.
+//     The shader reads only the chunk's own cell of it (see FRAG).
 //   - Which four array layers a chunk uses comes from a 16x16 lookup texture.
 //
 // ═══════════════════════════════════════════════════════════════════════════
@@ -212,14 +213,23 @@ void main() {
     vec2 auv = vec2(vTileUV.x, 1.0 - vTileUV.y);
 
     vec2 chunkUV = auv * uChunksPerSide;
-    vec2 texUV   = fract(chunkUV) * uTextureScale;
+    // Not fract(): the tileset repeats anyway, and the jump from 1 to 0 at every
+    // chunk edge made the GPU pick a far too small mip there, a thin line.
+    vec2 texUV   = chunkUV * uTextureScale;
 
     // Nearest-sampled at the centre of the chunk's texel: no interpolation
     // between neighbouring chunks' layer indices.
-    vec2 lutUV = (floor(chunkUV) + 0.5) / uChunksPerSide;
+    vec2 chunk = clamp(floor(chunkUV), 0.0, uChunksPerSide - 1.0);
+    vec2 lutUV = (chunk + 0.5) / uChunksPerSide;
     vec4 L = texture(uChunkLut, lutUV) * 255.0;
 
-    vec3 splat = texture(uAlphaAtlas, auv).rgb;
+    // R/G/B stand for other textures in every chunk, so the filter must never mix
+    // two cells of the atlas: half a texel from the edge is as far as it may go.
+    // Reading across painted a thin line of a wrong texture along the chunks.
+    // (MSUIClient keeps one array layer per chunk for the same reason.)
+    float halfTexel = 0.5 * uChunksPerSide / float(textureSize(uAlphaAtlas, 0).x);
+    vec2 inChunk = clamp(chunkUV - chunk, halfTexel, 1.0 - halfTexel);
+    vec3 splat = texture(uAlphaAtlas, (chunk + inChunk) / uChunksPerSide).rgb;
 
     if (uDebugMode == 1) { outColor = vec4(n * 0.5 + 0.5, 1.0); return; }
     if (uDebugMode == 2) { outColor = vec4(fract(chunkUV), 0.0, 1.0); return; }

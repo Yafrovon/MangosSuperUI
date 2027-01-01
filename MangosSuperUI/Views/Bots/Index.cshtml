@@ -242,12 +242,12 @@
             display: grid;
             grid-template-columns: 340px 1fr;
             gap: 16px;
-            height: calc(100vh - 360px);
+            height: calc(100vh - var(--subnav-height) - 360px);
             min-height: 420px;
         }
 
         .bt-page.cockpit-off .bt-layout {
-            height: calc(100vh - 215px);
+            height: calc(100vh - var(--subnav-height) - 215px);
         }
 
         /* --- Roster toolbar --- */

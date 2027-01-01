@@ -36,7 +36,7 @@ public class WorldPacksController : Controller
 
     // ── reads ──────────────────────────────────────────────────────────────
 
-    /// <summary>The World Packs overview page (Worldbuilding section; read-only).</summary>
+    /// <summary>The World Packs overview page (Worlds &amp; History; read-only).</summary>
     [HttpGet]
     public IActionResult Index() => View();
 

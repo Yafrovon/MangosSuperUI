@@ -47,6 +47,8 @@ public class SpellProgressionLoader
                   AND ct.trainer_class > 0
                   AND (ct.npc_flags & 16) != 0
                   AND ct.patch = 0
+                  -- a teacher of the class begins at level 1; the portal trainers begin at 20, and a party walked a quarter of an hour to one for nothing (FAULTS 243)
+                  AND IFNULL((SELECT MIN(x.reqlevel) FROM npc_trainer_template x WHERE x.entry = ct.trainer_id), 0) < 20
                 ORDER BY ct.trainer_class, ct.entry");
 
             var lessons = await conn.QueryAsync<dynamic>(@"
@@ -94,6 +96,10 @@ public class SpellProgressionLoader
     /// Dec 28, 2026 the nearest was asked whatever it could teach, and one visit in four was for nothing. Unknown on either side: yes.</summary>
     internal static bool CanTeach(int teaches, IEnumerable<int>? lessonLevels, int level) =>
         level <= 0 || teaches <= 0 || lessonLevels == null || teaches >= lessonLevels.Where(l => l <= level).DefaultIfEmpty(0).Max();
+
+    /// <summary>How far one goes for a lesson: 2000 yards, and after an hour with one that can be paid 5000. No trainer of shamans who teaches more than level 6
+    /// stands within 2000 yards of the Barrens; Torhoof, who heals party H, could not raise the dead at level 15 (main world, Dec 29, 2026, FAULTS 218).</summary>
+    internal static float SchoolReach(DateTime? lessonSince, DateTime now) => lessonSince is { } since && now - since >= TimeSpan.FromMinutes(60) ? 5000f : 2000f;
 
     /// <param name="level">Only trainers who have the lessons of this level (0: any).</param>
     /// <param name="playerGroups">Only trainers not hostile to these (0: any), as with the merchants. Judgeraven, a tauren, set out for a night

@@ -783,7 +783,7 @@ $(function () {
         $('#relMapView').remove();
 
         // Insert map view container after toolbar
-        var mapHtml = '<div id="relMapView" class="card" style="flex: 1; overflow-y: auto; max-height: calc(100vh - 240px);">'
+        var mapHtml = '<div id="relMapView" class="card" style="flex: 1; overflow-y: auto; max-height: calc(100vh - var(--subnav-height) - 240px);">'
             + '<div class="rel-map-loading"><i class="fa-solid fa-spinner fa-spin"></i> Building relationship map...</div>'
             + '</div>';
         $('#dataGrid').after(mapHtml);

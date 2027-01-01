@@ -1,6 +1,6 @@
 ﻿/* ============================================================
    MangosSuperUI — site.js
-   Global: Top-nav macro sections, sidebar collapse, reorder, theme customization
+   Global: Top-nav sections, second bar, sidebar, reorder, theme customization
    Runs on every page via _Layout.cshtml
    ============================================================ */
 
@@ -100,8 +100,7 @@
     // and mirrored by data-section="" on each .sidebar-section in _Sidebar.cshtml.
     var SECTIONS = [
         { key: 'admin', label: 'Server Administration', icon: 'fa-server', groups: ['operations', 'server', 'state'] },
-        { key: 'tuning', label: 'Gameplay Tuning', icon: 'fa-sliders', groups: ['content', 'loot', 'spells', 'rates', 'archive'] },
-        { key: 'worldbuilding', label: 'Worldbuilding', icon: 'fa-map', groups: ['quests', 'world', 'packs'] },
+        { key: 'tuning', label: 'Gameplay Tuning', icon: 'fa-sliders', groups: ['content', 'loot', 'spells', 'rates'] },
         { key: 'aibots', label: 'AI Bot Control', icon: 'fa-robot', groups: ['bots'] },
         { key: 'devdata', label: 'Data & Development', icon: 'fa-database', groups: ['data', 'devtools', 'gamedev'] },
         { key: 'wiki', label: 'Wiki', icon: 'fa-book', groups: ['wiki'] },
@@ -113,14 +112,10 @@
         operations: { name: 'Operations', icon: 'fa-gauge' },
         server: { name: 'Server', icon: 'fa-server' },
         state: { name: 'Worlds & History', icon: 'fa-layer-group' },
-        content: { name: 'Items', icon: 'fa-box-open' },
+        content: { name: 'Items & Objects', icon: 'fa-box-open' },
         loot: { name: 'Loot', icon: 'fa-dice-d20' },
         spells: { name: 'Spells', icon: 'fa-wand-sparkles' },
-        world: { name: 'World & Maps', icon: 'fa-map-location-dot' },
-        quests: { name: 'Quests', icon: 'fa-chess-board' },
-        packs: { name: 'World Packs', icon: 'fa-box-archive' },
         rates: { name: 'Rates', icon: 'fa-gauge-high' },
-        archive: { name: 'Archive', icon: 'fa-box-archive' },
         bots: { name: 'Bots', icon: 'fa-robot' },
         data: { name: 'Data', icon: 'fa-database' },
         devtools: { name: 'Bot Development', icon: 'fa-code' },
@@ -139,25 +134,21 @@
 
     // Default group order + item order within each group
     var DEFAULT_ORDER = {
-        groups: ['operations', 'server', 'state', 'content', 'loot', 'spells', 'rates', 'archive', 'quests', 'world', 'packs', 'bots', 'data', 'devtools', 'gamedev', 'wiki', 'gameworld', 'superui'],
+        groups: ['operations', 'server', 'state', 'content', 'loot', 'spells', 'rates', 'bots', 'data', 'devtools', 'gamedev', 'wiki', 'gameworld', 'superui'],
         items: {
             operations: ['home', 'console', 'players', 'accounts', 'realm'],
             server: ['serverlogs', 'livelogs', 'config'],
-            state: ['worlds', 'changes', 'activity'],
-            content: ['items', 'retextureengine'],
+            state: ['worlds', 'worldpacks', 'changes', 'activity'],
+            content: ['items', 'gameobjects', 'retextureengine'],
             loot: ['loottuner', 'instances', 'lootifier', 'questlootifier', 'craftinglootifier', 'professiontuning'],
-            spells: ['spells', 'patch', 'spellcompleter'],
-            quests: ['questatlas'],
-            world: ['worldmap', 'worldeditor', 'gameobjects'],
-            packs: ['worldpacks'],
+            spells: ['spells', 'spellcompleter'],
             rates: ['rates-xp', 'rates-rep', 'rates-honor'],
-            archive: ['visuallab'],
             bots: ['bots-dashboard', 'bots-fleet', 'bots-map', 'bots-chatfeel', 'bots-chatcapacity'],
             data: ['database', 'sourcemap'],
             devtools: ['circuittrace'],
             gamedev: ['weaponforge', 'armorforge'],
             wiki: ['wiki-code', 'wiki-lua'],
-            gameworld: ['armory'],
+            gameworld: ['worldmap', 'worldeditor', 'questatlas', 'armory'],
             superui: ['downloads-page', 'settings']
         }
     };
@@ -242,7 +233,7 @@
         Object.keys(order.items).forEach(function (groupKey) {
             var section = container.querySelector('[data-group="' + groupKey + '"]');
             if (!section) return;
-            var ul = section.querySelector('.sidebar-nav-collapsible');
+            var ul = section.querySelector('.sidebar-nav');
             if (!ul) return;
             order.items[groupKey].forEach(function (itemKey) {
                 var li = ul.querySelector('[data-nav-key="' + itemKey + '"]');
@@ -250,11 +241,9 @@
             });
         });
 
-        // Apply hidden groups
-        applySidebarVisibility();
-
-        // Point each top-nav tab at the first page of its section
+        // Point each top-nav tab at the first page of its section, and lay out the second bar
         applySectionTabs();
+        applySubnav();
     }
 
 
@@ -294,7 +283,7 @@
 
 
     // =========================================================
-    //  2B. SIDEBAR VISIBILITY — hide/show groups
+    //  2B. SECOND BAR — the active section's groups, minus the hidden ones
     // =========================================================
 
     var VISIBILITY_STORAGE_KEY = 'msui_sidebar_hidden';
@@ -309,144 +298,27 @@
         localStorage.setItem(VISIBILITY_STORAGE_KEY, JSON.stringify(hidden));
     }
 
-    function applySidebarVisibility() {
+    // Second bar: same group order as the user's saved order, hidden groups dropped,
+    // each tab pointing at its group's first page.
+    function applySubnav() {
         var container = document.getElementById('sidebarGroups');
-        if (!container) return;
+        var bar = document.getElementById('subNavGroups');
+        if (!container || !bar) return;
+
         var hidden = getHiddenGroups();
         var activeGroup = container.getAttribute('data-active-group') || '';
 
-        container.querySelectorAll('.sidebar-section').forEach(function (sec) {
-            var groupKey = sec.getAttribute('data-group');
+        getSidebarOrder().groups.forEach(function (groupKey) {
+            var tab = bar.querySelector('.subnav-tab[data-group="' + groupKey + '"]');
+            if (!tab) return;
+            bar.appendChild(tab);
+
             // Never hide the group containing the active page
-            if (hidden.indexOf(groupKey) !== -1 && groupKey !== activeGroup) {
-                sec.style.display = 'none';
-            } else {
-                sec.style.display = '';
-            }
+            tab.style.display = (hidden.indexOf(groupKey) !== -1 && groupKey !== activeGroup) ? 'none' : '';
+
+            var link = container.querySelector('.sidebar-section[data-group="' + groupKey + '"] .sidebar-nav-item a[href]');
+            if (link) tab.setAttribute('href', link.getAttribute('href'));
         });
-    }
-
-    // Apply visibility immediately (before DOMContentLoaded completes fully)
-    applySidebarVisibility();
-
-
-    // =========================================================
-    //  4. SIDEBAR COLLAPSE/EXPAND
-    // =========================================================
-
-    var COLLAPSE_STORAGE_KEY = 'msui_sidebar_expanded';
-    var COLLAPSED_STORAGE_KEY = 'msui_sidebar_collapsed';
-
-    function getExpandedGroups() {
-        try {
-            return JSON.parse(localStorage.getItem(COLLAPSE_STORAGE_KEY)) || [];
-        } catch { return []; }
-    }
-
-    function saveExpandedGroups(expanded) {
-        localStorage.setItem(COLLAPSE_STORAGE_KEY, JSON.stringify(expanded));
-    }
-
-    // Groups the user explicitly collapsed. A group in the active section is
-    // open by default; it only stays shut if the user shut it themselves.
-    function getCollapsedGroups() {
-        try {
-            return JSON.parse(localStorage.getItem(COLLAPSED_STORAGE_KEY)) || [];
-        } catch { return []; }
-    }
-
-    function saveCollapsedGroups(collapsed) {
-        localStorage.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify(collapsed));
-    }
-
-    function initSidebarCollapse() {
-        var container = document.getElementById('sidebarGroups');
-        if (!container) return;
-
-        var activeGroup = container.getAttribute('data-active-group') || '';
-        var activeSection = container.getAttribute('data-active-section') || '';
-        var sectionMeta = getSection(activeSection);
-        var sectionGroups = sectionMeta ? sectionMeta.groups : [];
-
-        var expanded = getExpandedGroups();
-        var collapsed = getCollapsedGroups();
-
-        // Every group in the active section opens by default (the sidebar only
-        // shows one section now, so there is room), unless it was shut by hand
-        // or the group is flagged data-default-collapsed (e.g. Archive), which
-        // stays shut until the user opens it themselves.
-        sectionGroups.forEach(function (g) {
-            var secEl = container.querySelector('.sidebar-section[data-group="' + g + '"]');
-            if (secEl && secEl.getAttribute('data-default-collapsed') === 'true') return;
-            if (collapsed.indexOf(g) === -1 && expanded.indexOf(g) === -1) expanded.push(g);
-        });
-
-        // The group holding the current page is always open
-        if (activeGroup) {
-            collapsed = collapsed.filter(function (g) { return g !== activeGroup; });
-            if (expanded.indexOf(activeGroup) === -1) expanded.push(activeGroup);
-        }
-
-        var sections = container.querySelectorAll('.sidebar-section');
-        sections.forEach(function (sec) {
-            var groupKey = sec.getAttribute('data-group');
-            if (expanded.indexOf(groupKey) !== -1 && collapsed.indexOf(groupKey) === -1) {
-                sec.classList.add('expanded');
-            } else {
-                sec.classList.remove('expanded');
-            }
-        });
-
-        saveExpandedGroups(expanded);
-        saveCollapsedGroups(collapsed);
-        updateLanderVisibility();
-
-        // Click handlers for section titles
-        container.querySelectorAll('.sidebar-section-title[data-toggle-group]').forEach(function (title) {
-            title.addEventListener('click', function () {
-                var groupKey = this.getAttribute('data-toggle-group');
-                var sec = this.closest('.sidebar-section');
-                var exp = getExpandedGroups();
-                var col = getCollapsedGroups();
-
-                if (sec.classList.contains('expanded')) {
-                    sec.classList.remove('expanded');
-                    exp = exp.filter(function (g) { return g !== groupKey; });
-                    if (col.indexOf(groupKey) === -1) col.push(groupKey);
-                } else {
-                    sec.classList.add('expanded');
-                    if (exp.indexOf(groupKey) === -1) exp.push(groupKey);
-                    col = col.filter(function (g) { return g !== groupKey; });
-                }
-
-                saveExpandedGroups(exp);
-                saveCollapsedGroups(col);
-                updateLanderVisibility();
-            });
-        });
-    }
-
-    function updateLanderVisibility() {
-        var lander = document.getElementById('sidebarLander');
-        if (!lander) return;
-        var container = document.getElementById('sidebarGroups');
-        var anyExpanded = false;
-
-        if (container) {
-            var activeSection = container.getAttribute('data-active-section') || '';
-            container.querySelectorAll('.sidebar-section.expanded').forEach(function (sec) {
-                // Only groups actually on screen (right section, not hidden) count
-                if (sec.getAttribute('data-section') !== activeSection) return;
-                if (sec.style.display === 'none') return;
-                anyExpanded = true;
-            });
-        }
-
-        if (anyExpanded) {
-            lander.classList.add('hidden');
-        } else {
-            lander.classList.remove('hidden');
-        }
     }
 
 
@@ -531,8 +403,6 @@
             worldmap: { icon: 'fa-map-location-dot', label: 'World Map' },
             items: { icon: 'fa-box-open', label: 'Items' },
             spells: { icon: 'fa-book-open', label: 'Spell Editor' },
-            patch: { icon: 'fa-wand-sparkles', label: 'Spell Creator' },
-            visuallab: { icon: 'fa-cube', label: 'Spell Visualizer' },
             spellcompleter: { icon: 'fa-flag-checkered', label: 'Spell Completer' },
             gameobjects: { icon: 'fa-cubes', label: 'Game Objects' },
             loottuner: { icon: 'fa-dice-d20', label: 'Loot Tuner' },
@@ -545,6 +415,8 @@
             weaponforge: { icon: 'fa-hammer', label: 'Weapon Forge' },
             armorforge: { icon: 'fa-shield-halved', label: 'Armor Forge' },
             worldeditor: { icon: 'fa-mountain-sun', label: '3D World Editor' },
+            questatlas: { icon: 'fa-chess-board', label: 'Quest Atlas' },
+            worldpacks: { icon: 'fa-box-archive', label: 'World Packs' },
             'rates-xp': { icon: 'fa-arrow-trend-up', label: 'XP Rates' },
             'rates-rep': { icon: 'fa-handshake', label: 'Reputation Rates' },
             'rates-honor': { icon: 'fa-medal', label: 'Honor Rates' },
@@ -782,8 +654,8 @@
                         if (h.indexOf(gk) === -1) h.push(gk);
                     }
                     saveHiddenGroups(h);
-                    applySidebarVisibility();
                     applySectionTabs();
+                    applySubnav();
                     // Update row styling
                     row.classList.toggle('hidden-group', !this.checked);
                 });
@@ -878,7 +750,6 @@
 
     document.addEventListener('DOMContentLoaded', function () {
         applySidebarOrder();
-        initSidebarCollapse();
         initCustomizeModal();
     });
 

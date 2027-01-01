@@ -39,5 +39,14 @@ Dec 28, 2026. Design, nothing of it is built yet.
 | Special | many casters, lava | doors with levers, cannon and gate, patrol after each door |
 | Practice | party 217 to 221 (Horde) at level 14 to 15 | party 214, 224, 225, 228, 230 (Alliance) at level 17 to 18 |
 
+## The Deadmines, what is needed (read Dec 29, 00:26 from the world's tables and the Core's script)
+- Way in: trigger 78 at (-11208.5, 1685.3, 25.8) in Moonbrook. Out: 119 at the entrance, 121 behind VanCleef (-110.8, -1009.2, 34.8).
+- Order: Rhahk'Zor 644 (19), Miner Johnson 3586 (19, rare), Sneed's Shredder 642 (20, Sneed 643 comes out of it), Gilnid 1763 (20), Mr. Smite 646 (20), Captain
+  Greenskin 647 (20), Edwin VanCleef 639 (21), Cookie 645 (20). Garrison 17 to 20, nearly all elite: the party goes at 18.
+- **Three doors open by themselves** when Rhahk'Zor, Sneed and Gilnid die (`OnCreatureDeath`). A patrol comes 60 seconds after the first and 30 after the third.
+- **The iron door** needs the cannon: Defias Gunpowder (object 17155, a chest at (-106.4, -617.3, 13.8), gives item 5397), then the cannon (16398, at
+  (-107.6, -659.7, 7.2)) with it. That is the only new step: "use an object at a place" on the way, with `NormalUse`.
+- Built Dec 29: the entry in `DungeonBook`; shut doors, gunpowder and cannon by the general rule of FAULTS 186 (seen at work Dec 29, 04:13:49). The way there needs the tram (FAULTS 175).
+
 ## Measure
 Eight to ten runs for each dungeon on the second world before a real party goes in.

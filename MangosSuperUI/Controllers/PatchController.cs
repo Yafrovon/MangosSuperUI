@@ -57,7 +57,9 @@ public partial class PatchController : Controller
         _config = config;
     }
 
-    public IActionResult Index() => View();
+    /// <summary>The browser Spell Creator page is retired (2026-12-30). The endpoints below stay:
+    /// Spell Completer, Profession Tuning and MSUIClient's Test Live build and fetch patch-3 here.</summary>
+    public IActionResult Index() => RedirectToAction("Index", "SpellCompleter");
 
     // ===================== SOURCE SPELL LOOKUP =====================
 

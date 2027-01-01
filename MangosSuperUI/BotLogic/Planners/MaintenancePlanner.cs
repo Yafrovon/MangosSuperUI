@@ -363,10 +363,16 @@ public sealed class MaintenancePlanner : IBotPlanner
                 if (fails >= QuestPlanner.FailCap(ctx))
                 {
                     CircuitTrace.Hit(ctx.Guid, "maint: quest fail cap hit, shelving quest", fails);
-                    id.DeferQuest(blamed, TimeSpan.FromMinutes(QuestDeathDeferMinutes));
+                    var rest = id.RestAfter(blamed, TimeSpan.FromMinutes(QuestDeathDeferMinutes), ctx.QuestLog.GetValueOrDefault(blamed)?.Gained ?? 0, ctx.QuestLog.GetValueOrDefault(blamed)?.Status == 1);
+                    id.DeferQuest(blamed, rest);
                     id.QuestFailStreak.Remove(blamed);
                     _log.LogInformation("[REZ] {Name} shelving quest [{Q}] {Min}min — {N} death(s) attributed (won't route back)",
-                        ctx.Name, blamed, QuestDeathDeferMinutes, fails);
+                        ctx.Name, blamed, (int)rest.TotalMinutes, fails);
+                    if (id.CountDefeat(blamed))
+                    {
+                        CircuitTrace.Hit(ctx.Guid, "maint: beaten too often by this quest, levels first", blamed);
+                        _log.LogInformation("[REZ] {Name} was beaten {N} times by quest [{Q}], it rests until level {L}", ctx.Name, id.Defeats[blamed], blamed, id.GivenUp[blamed]);
+                    }
                 }
                 else
                 {
@@ -400,6 +406,11 @@ public sealed class MaintenancePlanner : IBotPlanner
                 DeathCluster = deathCluster || rapidRedeath,
                 HearthEscape = hearthEscape   // FINDING_008: persistent loop → port to racial start, not the graveyard
             };
+            // A merchant among enemies: Lostearth's armour was broken, the nearest smith stands in the middle of Moonbrook, three deaths on the way to him
+            // in eight minutes and the same choice again (main world, Dec 29, 2026, 01:48 to 01:56, FAULTS 184).
+            if (ctx.Service is { } trip && trip.TargetPos.Map == deathPos.Map
+                && MathF.Sqrt((trip.TargetPos.X - deathPos.X) * (trip.TargetPos.X - deathPos.X) + (trip.TargetPos.Y - deathPos.Y) * (trip.TargetPos.Y - deathPos.Y)) < DeadlyShopYards)
+                ShopBeyondReach(ctx, trip);
             ctx.Service = null;   // drop any in-flight vendor trip — recovery owns the bot; re-evaluate after heal
             ctx.SetStep(ctx.NormalRules ? "corpse_run" : "rez_wait");
             _log.LogInformation("[REZ] {Name} DEATH @ ({X:F0},{Y:F0})@{Map} loop={Loop} streak={Streak} recent={Recent}{Cluster}{Rapid}{Hearth} (deaths={Deaths} hearthWin={HearthN})",
@@ -660,7 +671,17 @@ public sealed class MaintenancePlanner : IBotPlanner
 
             var target = new Vec4(vendor.X, vendor.Y, vendor.Z, vendor.MapId);
             float startDist = ctx.Pos.Dist2D(target.Pos);
-            if (startDist > VendorMaxTravelYards)
+            // Broken gear is worth any walk, and the own stone rather: Berensteel fought on with armour at zero among harpies of 23 to 28, the next smith 3,400 yards
+            // away, and died four times in half an hour (main world, Dec 30, 2026, 00:05 to 00:33, FAULTS 262).
+            bool walks = false;
+            if (startDist > VendorMaxTravelYards && ctx.NormalRules && requireRepair && ctx.Durability <= 0 && ctx.Identity is not { IsGrouped: true })
+            {
+                ctx.NoWayToSmithUtc = now;
+                walks = !Brain.BotBrain.HearthsForTheSmith(ctx, now);
+                CircuitTrace.HitNote(ctx.Guid, "maint: broken gear and the smith far away", walks ? "walks" : "own stone");
+                if (walks) ctx.NoWayToSmithUtc = null;   // cb:fold the note above says it
+            }
+            if (startDist > VendorMaxTravelYards && !walks)
             {
                 CircuitTrace.Hit(ctx.Guid, "maint: nearest vendor past travel cap", startDist);
                 _log.LogInformation("[VENDOR] {Name} nearest {Vendor} @ {Dist:F0}yd past policy cap {Cap:F0} → giveup",
@@ -728,17 +749,23 @@ public sealed class MaintenancePlanner : IBotPlanner
             // On foot, with fights and rests on the way, 550 yards take longer than one leg allows (Dec 28, 2026: six of
             // fourteen trips given up half way). Whoever has come nearer goes on.
             float left = ctx.Pos.Dist2D(sv.TargetPos.Pos);
-            if (ctx.NormalRules && failure.Reason == "deadline" && left < sv.Nearest - 25f)
+            if (ctx.NormalRules && failure.Reason == "deadline" && (ctx.RoadCameNearer(sv.TargetPos.X, sv.TargetPos.Y, DateTime.UtcNow) || left < sv.Nearest - 25f))
             {
                 CircuitTrace.Hit(ctx.Guid, "maint: walk took long but came nearer, going on", left);
-                sv.Nearest = left;
+                sv.Nearest = Math.Min(left, sv.Nearest);
                 return MoveToVendor(sv);
             }
 
             _log.LogInformation("[VENDOR] {Name} route FAILED reason={Reason} (target entry={Entry} @ ({TX:F0},{TY:F0})) → giveup",
                 ctx.Name, failure.Reason, sv.TargetNpcEntry, sv.TargetPos.X, sv.TargetPos.Y);
-            if (failure.Reason is "no_path" or "empty_path" or "path_unsafe" or "too_strong" or "no_way") ShopBeyondReach(ctx, sv);
-            return GiveUp(ctx, $"route {failure.Reason}");
+            bool leftOut = failure.Reason is "no_path" or "empty_path" or "path_unsafe" or "too_strong" or "no_way";
+            if (leftOut) ShopBeyondReach(ctx, sv, wholeTown: failure.Reason == "no_way" && left > DeadlyShopYards);
+            // A walk that comes no nearer is no way either: with a broken bow every fight takes a hundred seconds. Forumsprime, 38,000 copper in the purse, set out eight times for a smith
+            // 1,800 yards away, came ten yards far each time and died seven times in 27 minutes, the stone unused (main world, Dec 30, 2026, 14:34 to 15:01, FAULTS 300).
+            if ((leftOut || failure.Reason == "deadline") && ctx.NormalRules && ctx.Durability <= 0) ctx.NoWayToSmithUtc = DateTime.UtcNow;   // cb:fold read by HearthsForTheSmith
+            // This one is out of the choice, so the next one can be asked at once: Lostearth went questing with armour at zero for five minutes
+            // (main world, Dec 29, 2026, 02:04, FAULTS 184).
+            return GiveUp(ctx, $"route {failure.Reason}", leftOut && ctx.NormalRules ? NextShopSec : VendorGiveupCooldownSec);
         }
 
         float dist = ctx.Pos.Dist2D(sv.TargetPos.Pos);
@@ -842,12 +869,18 @@ public sealed class MaintenancePlanner : IBotPlanner
         return FinishVendor(ctx);
     }
 
-    // Nobody is set down beside a merchant under normal rules, so the next trip goes to another one.
-    private static void ShopBeyondReach(BotContext ctx, ServiceScratch sv)
+    private const float DeadlyShopYards = 250f;
+    private const double NextShopSec = 5;
+    // Nobody is set down beside a merchant under normal rules, so the next trip goes to another one. The same after a death near him.
+    private void ShopBeyondReach(BotContext ctx, ServiceScratch sv, bool wholeTown = false)
     {
         if (!ctx.NormalRules || ctx.Identity is not { } id) return;   // cb:fold an older core still hops, the give-up probe carries it
-        CircuitTrace.Hit(ctx.Guid, "maint: no road to this merchant, left out for an hour", sv.TargetNpcEntry);
-        id.ShopsBeyondReach.Add((sv.TargetPos, DateTime.UtcNow.AddMinutes(ShopBeyondReachMin)));
+        CircuitTrace.Hit(ctx.Guid, "maint: no road to this merchant or death near him, left out for an hour", sv.TargetNpcEntry);
+        var until = DateTime.UtcNow.AddMinutes(ShopBeyondReachMin);
+        id.ShopsBeyondReach.Add((sv.TargetPos, until));
+        // No road to one is no road to his neighbours: eight smiths of Thunder Bluff were asked for one after the other (FAULTS 258).
+        if (wholeTown)
+            foreach (var next in _zoneData.ShopsAround(sv.TargetPos, DeadlyShopYards)) id.ShopsBeyondReach.Add((next, until));   // cb:fold neighbours of the one probed above
     }
 
     // REPAIR_ACK landed (or its deadline), OR REPAIR_FAIL negated the WAIT. Distinguish the
@@ -926,11 +959,11 @@ public sealed class MaintenancePlanner : IBotPlanner
 
     // Abandon the trip (no vendor / too far / unreachable) — longer cooldown so we quest a
     // while before retrying instead of re-rolling the same far vendor every tick.
-    private StepResult GiveUp(BotContext ctx, string why)
+    private StepResult GiveUp(BotContext ctx, string why, double cooldown = VendorGiveupCooldownSec)
     {
         CircuitTrace.HitNote(ctx.Guid, "maint: vendor giveup", why);
         if (ReturnIfTeleported(ctx, tripFailed: true) is { } ret) { CircuitTrace.Hit(ctx.Guid, "maint: return hop before giveup"); return ret; }   // hop home first if we teleported in
-        if (ctx.Identity is { } id) { CircuitTrace.Hit(ctx.Guid, "maint: giveup cooldown set", VendorGiveupCooldownSec); id.VendorCooldownUntil = DateTime.UtcNow.AddSeconds(VendorGiveupCooldownSec); }
+        if (ctx.Identity is { } id) { CircuitTrace.Hit(ctx.Guid, "maint: giveup cooldown set", cooldown); id.VendorCooldownUntil = DateTime.UtcNow.AddSeconds(cooldown); }
         ctx.Service = null;
         ctx.SetStep($"vendor_giveup:{why}");
         // [VENDOR] point 6 — THE silent killer, now loud. This is the line that was never
@@ -938,7 +971,7 @@ public sealed class MaintenancePlanner : IBotPlanner
         // failure / never arrived) lands here with the cooldown it just set, so the next run
         // says exactly WHY the loop never reaches the end. Warning level so it can't be missed.
         _log.LogWarning("[VENDOR] {Name} GIVEUP why='{Why}' (cooldown {Sec}s) bag={Bag} dur={Dur} z={Zone} pos=({X:F0},{Y:F0})@{Map} lvl={Lvl}",
-            ctx.Name, why, VendorGiveupCooldownSec, ctx.FreeSlots, ctx.Durability, ctx.ZoneId, ctx.Pos.X, ctx.Pos.Y, ctx.MapId, ctx.Level);
+            ctx.Name, why, cooldown, ctx.FreeSlots, ctx.Durability, ctx.ZoneId, ctx.Pos.X, ctx.Pos.Y, ctx.MapId, ctx.Level);
         return StepResult.Complete();
     }
 

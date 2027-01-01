@@ -98,6 +98,10 @@ public sealed class BotBrain
     // same 15-second budget as STATE continuity so the faster brain ticks between fresh STATE packets do
     // not turn a long, healthy travel leg into an outcome-clock wedge.
     private const double PhysicalAdvanceFreshSec = StillStateContinuitySec;
+    // Whoever levels by the ordinary rules fights, loots and eats on the way. Fifteen seconds beside a grey wolf were "stuck" when the last success was
+    // long ago: 26 of 33 alarms in 35 minutes struck somebody who had been given a path in the last minute, and each one throws the walk away. Vorhand had
+    // taken the tram to Stormwind for a quest and turned round there (main world, Dec 29, 2026, 01:07, FAULTS 183).
+    private const double WalkFreshSec = 75;
 
     // [ESCAPE] (FINDING_010) Stranded escalation: this many consecutive wedge trips with zero real
     // kills in between (WedgeStreak — a kill clears it) means the park→local-relocate ladder is not
@@ -313,6 +317,12 @@ public sealed class BotBrain
             _executor.ClearPending(ctx);
         }
 
+        if (DiedOnAnErrand(ctx))
+        {
+            CircuitTrace.Hit(ctx.Guid, "tick: died on the way to a merchant, the walk is over");
+            _executor.ClearPending(ctx);
+        }
+
         if (ctx.Failure == null && ctx.WalksForAnOldOrder(DateTime.UtcNow))
         {
             CircuitTrace.Hit(ctx.Guid, "tick: the party wants to be elsewhere, old walk dropped");
@@ -330,7 +340,9 @@ public sealed class BotBrain
         //     re-path stutter — and push the next rescan. Skipped when a failure is
         //     already pending (3b owns that) or the leg isn't interruptible (RescanAtUtc null).
         var p = ctx.Pending;
-        if (p != null && ctx.Failure == null && p.RescanAtUtc is DateTime due && DateTime.UtcNow >= due)
+        // Not in the air or aboard: what lies below is not near. Crazyreaper flew to the Crossroads and straight back, for quests at the gate of the town it had
+        // just left (main world, Dec 29, 2026, 13:19, FAULTS 228).
+        if (p != null && ctx.Failure == null && p.RescanAtUtc is DateTime due && DateTime.UtcNow >= due && DateTime.UtcNow >= ctx.RidingUntil)
         {
             CircuitTrace.Hit(ctx.Guid, "tick: soft re-plan rescan due");
             var rescan = planner.Rescan(ctx, snap);
@@ -876,7 +888,7 @@ public sealed class BotBrain
         bool physicalAdvanceFresh = ctx.LastPhysicalAdvanceUtc != default
             && ctx.LastPhysicalAdvanceBridgeSessionId == ctx.BridgeSessionId
             && utcNow >= ctx.LastPhysicalAdvanceUtc
-            && (utcNow - ctx.LastPhysicalAdvanceUtc).TotalSeconds <= PhysicalAdvanceFreshSec;
+            && (utcNow - ctx.LastPhysicalAdvanceUtc).TotalSeconds <= (ctx.NormalRules ? WalkFreshSec : PhysicalAdvanceFreshSec);
         if (physicalAdvanceFresh)   // cb:fold pure wedge classifier; caller probes PhysicalAdvanceFresh
             return WedgeGate.PhysicalAdvanceFresh;
 
@@ -1270,6 +1282,20 @@ public sealed class BotBrain
         => ctx.OnlyDeadlyWaysUtc is DateTime seen && now - seen < TimeSpan.FromMinutes(2) &&
            ctx.Inn is { } inn && (inn.Map != ctx.MapId || Math.Pow(ctx.Pos.X - inn.X, 2) + Math.Pow(ctx.Pos.Y - inn.Y, 2) > 300.0 * 300.0) && MayHearth(ctx, now);
 
+    // Broken gear and no way to a smith that is not too dangerous: the own stone, towns have one. Xanstrider hunted on in the Wetlands with a broken weapon,
+    // was refused twelve ways to a smith within the hour and died five times in 25 minutes, twice to a single enemy below its level (main world, Dec 29,
+    // 2026, 18:18 to 18:41, FAULTS 247).
+    internal static bool HearthsForTheSmith(BotContext ctx, DateTime now)
+        => ctx.NoWayToSmithUtc is DateTime refused && now - refused < TimeSpan.FromMinutes(2) && ctx.Durability <= 0 && ctx.RepairWorthAsking &&
+           ctx.Identity is not { IsGrouped: true } &&
+           ctx.Inn is { } inn && (inn.Map != ctx.MapId || Math.Pow(ctx.Pos.X - inn.X, 2) + Math.Pow(ctx.Pos.Y - inn.Y, 2) > 300.0 * 300.0) && MayHearth(ctx, now);
+
+    internal static bool HearthsWithTheParty(BotContext ctx, DateTime now)
+        => ctx.HomeTogetherUtc is DateTime called && now - called < TimeSpan.FromMinutes(4) && ctx.Identity is { IsGrouped: true } && !AtOwnInn(ctx) && MayHearth(ctx, now);
+
+    internal static bool HearthsCutOff(BotContext ctx, DateTime now)
+        => ctx.CutOffUtc is DateTime since && now - since < TimeSpan.FromMinutes(6) && ctx.Identity is { IsGrouped: true } && !AtOwnInn(ctx) && MayHearth(ctx, now);
+
     /// <summary>What a character does by itself when it is lost. Needs a core that announces normal_rules.</summary>
     internal async Task<bool> TryOwnStoneAsync(BotContext ctx)
     {
@@ -1293,6 +1319,27 @@ public sealed class BotBrain
             CircuitTrace.Hit(ctx.Guid, "hearth: only deadly ways out");
             ctx.OnlyDeadlyWaysUtc = null;
             await CastHearthAsync(ctx, now, "has only deadly ways out");
+            return true;
+        }
+        if (HearthsCutOff(ctx, now))
+        {
+            CircuitTrace.Hit(ctx.Guid, "hearth: cut off from the party");
+            ctx.CutOffUtc = null;
+            await CastHearthAsync(ctx, now, "is cut off from the party");
+            return true;
+        }
+        if (HearthsWithTheParty(ctx, now))
+        {
+            CircuitTrace.Hit(ctx.Guid, "hearth: with the whole party, to the smith at home");
+            ctx.HomeTogetherUtc = null;
+            await CastHearthAsync(ctx, now, "goes home with the party, somebody's gear is broken and no smith is near");
+            return true;
+        }
+        if (HearthsForTheSmith(ctx, now))
+        {
+            CircuitTrace.Hit(ctx.Guid, "hearth: broken gear, no way to a smith");
+            ctx.NoWayToSmithUtc = null;
+            await CastHearthAsync(ctx, now, "wears broken gear and finds no way to a smith");
             return true;
         }
         if (!ShouldHearth(ctx, now)) return false;   // cb:fold nothing to do for a character that can move; each positive arm probes
@@ -1678,6 +1725,13 @@ public sealed class BotBrain
                 break;
         }
     }
+
+    /// <summary>
+    /// Dead on the way to a merchant: the goal stays the same, so nothing ended the wait for the walk, and the Core had raised the character before it ran
+    /// out. The death was never booked, and whoever rose stood there until the wait was over (Lostearth, Dec 29, 2026, 02:14:34 to 02:16:19, FAULTS 185).
+    /// </summary>
+    internal static bool DiedOnAnErrand(BotContext ctx) =>
+        ctx.NormalRules && ctx.Dead && ctx.Goal == Goal.Maintenance && ctx.Service != null && ctx.Pending is { CommandType: "MOVE_TO" };
 
     private static void ResetScratch(BotContext ctx)
     {

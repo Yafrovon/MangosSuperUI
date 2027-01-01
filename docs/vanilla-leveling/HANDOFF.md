@@ -66,13 +66,15 @@ rewards on the main world that were not earned (quests 62, 76, 754).
 | Core | `~/vmangos`, port 8085, screen `mangosd` under gdb | `~/bwl-world`, port 8087, screen `mangosd-bwl` |
 | Web | port 5000, systemd `mangossuperui` | port 5001 |
 | Databases | `characters`, `mangos`, `logs`, `vmangos_admin` | the same with `_bwl` |
-| **Running at 20:57** | Core `7587ef573349` since 20:46, web `17dac8d823f2` since 20:56 | Core `7587ef573349`, web `9db9931a42df`, visit 21 since 20:31 and a hunting party |
+| **Running at 20:50** | Core `d13f9033a17c` since Dec 31, 20:45, web `a99144b42c32` since 18:55; releases only through `quiet_release.sh` | The same two, everybody on, brain on, some switches differ from the main world, see STATE |
 
 - Core log: `~/vmangos/run/bin/Server.log`, archived per release to `~/lvl/logs/`. Web log: `journalctl -u mangossuperui`. Releases: `~/lvl/releases.log`.
   Second world: `~/bwl-world/run/logs/Server.log` (starts empty at each restart, the old one is archived) and `~/bwl-world/webapp.log`.
 - **The Core source is not in this repo.** It is `~/lvl/core` on the box, built from the raid campaign's source plus the patches in
   `tools/vanilla-campaign/patches/` (`normal_rules_patch.py` and the `SuiNormal*.inl` files). **`tools/` is git-ignored: patches and scripts exist only on
   this PC and as copies on the box.**
+- **For Nico to commit** the Core part also goes into `~/vmangos` (first on Dec 28, 21:53, uncommitted). That tree has raid code the running Core lacks and the other way
+  round, so never copy `~/lvl/core` there: patch a fresh copy of commit `07732dbf3` with the same scripts, build it, then copy only the changed files. No build, restart or commit there.
 - The brain is this repo (`BotLogic/`, `Services/BotBrainService.cs`), unstaged. 799 tests passed at 11:09.
 - Everything the campaign changed applies only to characters under "normal rules" (`NormalRules`), which the raid characters are not.
 
@@ -91,7 +93,7 @@ Scripts in `tools/vanilla-campaign/` (call with bash):
 | `lab_dungeon.sh`, `lab_dungeon_log.sh`, `lab_check.py`, `lab_party.sh`, `lab_put.sh` | dungeon tests with copies |
 | `measure/` | scripts that evaluate the fight log, see its README |
 
-Core releases on the main world at most every half hour (last 10:56, so **from 11:27**); web only at any time.
+Core releases on the main world at most every half hour (last Dec 30, 22:08, so **from 22:38**), and never with a person in the game (FAULTS 286); web only at any time.
 
 ## 5. In flight, in this order
 
@@ -123,7 +125,8 @@ Core releases on the main world at most every half hour (last 10:56, so **from 1
    Corshade's party is on its way to Vejrek (1678).
 7. Open faults: 114 (casters without mana against enemies who heal; learned weights per kind of enemy were replayed and rejected, see there), 113
    (druids: using Teleport: Moonglade and coming back), 109 (camp out of a caster's sight), 106 (quests with little time), quest 1640 and warlocks' 1473.
-8. Later: walking quest givers, flight points, mounts at 40, ships and zeppelins, the rest of the TBC brain rules (`tools/vanilla-campaign/portion2/`), the
+8. **Speed first (Nico asked, Dec 29, 11:00): flights (223, live), then parties against single enemies (224), then `GroupDefend`.** Measure with `measure/standing.py 480`, `measure/fly.py`. Fewer, bundled releases.
+9. Later: walking quest givers, mounts at 40, ships and zeppelins, the rest of the TBC brain rules (`tools/vanilla-campaign/portion2/`), the
    Deadmines with the Alliance party (notes in [dungeons/DESIGN](dungeons/DESIGN.md)), then the raids.
 
 ## 6. What the last hours showed

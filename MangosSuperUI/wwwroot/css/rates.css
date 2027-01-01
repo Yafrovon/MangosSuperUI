@@ -355,7 +355,7 @@
 
 /* Faction table scrolls inside its panel so the page itself stays one screen. */
 .rt-scroll {
-    max-height: calc(100vh - 380px);   /* refined by rates-rep.js fitHeight() */
+    max-height: calc(100vh - var(--subnav-height) - 380px);   /* refined by rates-rep.js fitHeight() */
     min-height: 240px;
     overflow: auto;
 }

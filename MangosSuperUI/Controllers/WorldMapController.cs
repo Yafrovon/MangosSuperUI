@@ -174,99 +174,6 @@ public class WorldMapController : Controller
         return Json(new { spawns });
     }
 
-    // ===================== CUSTOM OBJECT CATALOG =====================
-
-    /// <summary>
-    /// GET /WorldMap/Catalog
-    /// Returns all custom gameobject templates (900000+) for the placement picker.
-    /// </summary>
-    [HttpGet]
-    public async Task<IActionResult> Catalog()
-    {
-        using var conn = _db.Mangos();
-
-        var sql = @"
-            SELECT entry, type, displayId, name
-            FROM gameobject_template
-            WHERE entry >= @Start
-              AND patch = (SELECT MAX(patch) FROM gameobject_template gt2 WHERE gt2.entry = gameobject_template.entry)
-            ORDER BY entry";
-
-        var objects = await conn.QueryAsync<dynamic>(sql, new { Start = CUSTOM_RANGE_START });
-
-        return Json(new { objects });
-    }
-
-    // ===================== PLACE GAMEOBJECT =====================
-
-    /// <summary>
-    /// POST /WorldMap/PlaceObject
-    /// Inserts a gameobject spawn directly into the gameobject table.
-    /// Auto-resolves Z from heightmap if Z is 0 (or very close to it).
-    /// </summary>
-    [HttpPost]
-    public async Task<IActionResult> PlaceObject([FromBody] PlaceObjectRequest req)
-    {
-        if (req.Entry <= 0)
-            return BadRequest(new { error = "Invalid entry" });
-
-        using var conn = _db.Mangos();
-
-        // Verify the template exists
-        var exists = await conn.ExecuteScalarAsync<int>(
-            "SELECT COUNT(*) FROM gameobject_template WHERE entry = @Entry",
-            new { req.Entry });
-
-        if (exists == 0)
-            return BadRequest(new { error = $"Template entry {req.Entry} not found" });
-
-        // Auto-resolve Z from heightmap if the client sent ~0
-        float finalZ = req.Z;
-        bool zResolved = false;
-        if (Math.Abs(req.Z) < 0.1f && _heightMap.IsAvailable)
-        {
-            var terrainZ = _heightMap.GetHeight(req.Map, req.X, req.Y);
-            if (terrainZ.HasValue)
-            {
-                finalZ = terrainZ.Value;
-                zResolved = true;
-            }
-        }
-
-        // Insert spawn — guid is auto_increment
-        var sql = @"
-            INSERT INTO gameobject (id, map, position_x, position_y, position_z,
-                                    orientation, rotation0, rotation1, rotation2, rotation3,
-                                    spawntimesecsmin, spawntimesecsmax, animprogress, state,
-                                    spawn_flags, patch_min, patch_max)
-            VALUES (@Entry, @Map, @X, @Y, @Z,
-                    @Orientation, 0, 0, 0, 0,
-                    180, 180, 100, 1,
-                    0, 0, 10)";
-
-        await conn.ExecuteAsync(sql, new
-        {
-            req.Entry,
-            req.Map,
-            X = req.X,
-            Y = req.Y,
-            Z = finalZ,
-            Orientation = req.Orientation
-        });
-
-        var newGuid = await conn.ExecuteScalarAsync<int>("SELECT LAST_INSERT_ID()");
-
-        return Json(new
-        {
-            success = true,
-            guid = newGuid,
-            z = finalZ,
-            zResolved,
-            message = $"Spawned entry {req.Entry} at ({req.X:F1}, {req.Y:F1}, {finalZ:F1}) — GUID {newGuid}"
-                    + (zResolved ? " [Z from heightmap]" : "")
-        });
-    }
-
     /// <summary>
     /// DELETE /WorldMap/DeleteSpawn?guid=12345
     /// Removes a gameobject spawn.
@@ -287,14 +194,4 @@ public class WorldMapController : Controller
         // Prevent path traversal
         return Path.GetFileName(name ?? "Azeroth");
     }
-}
-
-public class PlaceObjectRequest
-{
-    public int Entry { get; set; }
-    public int Map { get; set; }
-    public float X { get; set; }
-    public float Y { get; set; }
-    public float Z { get; set; }
-    public float Orientation { get; set; }
 }

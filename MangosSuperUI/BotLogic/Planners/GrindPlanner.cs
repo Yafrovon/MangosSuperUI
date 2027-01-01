@@ -49,6 +49,10 @@ public sealed class GrindPlanner : IBotPlanner
     /// 22 visits 18.4 and 18 % (Dec 28, 2026, 16:00 to 19:27, FAULTS 153).</summary>
     private const int GroundCrowd = 4;
     private const int WalkCooldownMin = 3;
+
+    /// <summary>Whoever still stands where it fell may set out again: after a new death at once, or when the walk begun three quarters of a minute ago was
+    /// broken off. Without this it hunted on beside its body until the pause between two walks was over (FAULTS 173).</summary>
+    internal static bool StillWhereItFell(DateTime died, DateTime setOut, DateTime now) => died > setOut || now - setOut > TimeSpan.FromSeconds(45);
     private static readonly TimeSpan WalkDeadline = TimeSpan.FromMinutes(6);
     private const int GrindHubJumpCooldownMin = 10;  // bound a bad camp/data landing; never continent-ping-pong
     private const int GrindHubQuestRescanParkSec = 8; // wait for cross-map STATE, then select quests at the new camp
@@ -56,16 +60,97 @@ public sealed class GrindPlanner : IBotPlanner
     private readonly ILogger<GrindPlanner> _log;
     private readonly ZoneSafetyMap _safety;
 
-    public GrindPlanner(ILogger<GrindPlanner> log, ZoneSafetyMap safety)
+    private readonly QuestGraphLoader? _quests;
+
+    public GrindPlanner(ILogger<GrindPlanner> log, ZoneSafetyMap safety, QuestGraphLoader? quests = null)
     {
+        _quests = quests;
         _log = log;
         _safety = safety;
     }
 
     public Goal Handles => Goal.Grinding;
 
+    internal static readonly TimeSpan VoyageTime = TimeSpan.FromMinutes(90);
+    private const int VoyageFromLevel = 10;
+    private const float HarbourYards = 60f;
+    private static float Yards(BotStateSnapshot s, Vec4 p) => MathF.Sqrt((s.X - p.X) * (s.X - p.X) + (s.Y - p.Y) * (s.Y - p.Y));
+
+    /// <summary>One step of the journey over the sea. Null = there is none (any more), the hunt goes on.</summary>
+    internal StepResult? Sail(BotContext ctx, BotStateSnapshot snap, DateTime now)
+    {
+        if (!ctx.NormalRules || ctx.Identity is not { Overseas: { } sea } id) return null;   // cb:fold nobody is under way; every arm of a journey probes
+        float away = sea.To.Map == snap.MapId ? MathF.Sqrt((snap.X - sea.To.X) * (snap.X - sea.To.X) + (snap.Y - sea.To.Y) * (snap.Y - sea.To.Y)) : float.MaxValue;
+        bool failed = ctx.Failure is { CommandType: "MOVE_TO" };
+        int fails = sea.Fails + (failed ? 1 : 0);
+        if (away < 60f || now >= sea.Until || fails >= 4 || ctx.GroupOrder.IsActive)
+        {
+            CircuitTrace.HitNote(ctx.Guid, "voyage: over", away < 60f ? "arrived" : "given up");
+            _log.LogInformation("[VOYAGE] {Name} {End} on map {Map} @ ({X:F0},{Y:F0}), goal ({GX:F0},{GY:F0}) on map {GMap}, {Fails} failures, last {Why}", ctx.Name,
+                away < 60f ? "has arrived" : "gives up", snap.MapId, snap.X, snap.Y, sea.To.X, sea.To.Y, sea.To.Map, fails, ctx.Failure?.Reason ?? "none");
+            id.Overseas = null;
+            id.OverseasNotBefore = now.AddHours(away < 60f ? 4 : 2);
+            id.GrindLockUntil = null;               // look for quests here first
+            id.ClearGrindRelocate();
+            if (failed) ctx.Failure = null;
+            return null;
+        }
+        if (failed)
+        {
+            CircuitTrace.HitNote(ctx.Guid, "voyage: a leg failed, once more in a moment", ctx.Failure!.Reason);
+            _log.LogInformation("[VOYAGE] {Name} held up ({Why}) on map {Map} @ ({X:F0},{Y:F0}), {Fails} of 4", ctx.Name, ctx.Failure.Reason, snap.MapId, snap.X, snap.Y, fails);
+            Vec4? harbour = sea.Via == null && ctx.Failure.Reason == "no_ship" && ctx.Failure.Pier is { } p && p.Map == snap.MapId && Yards(snap, p) > HarbourYards ? p : null;
+            id.Overseas = sea with { Fails = fails, Via = harbour };
+            if (harbour is { } h)
+            {
+                CircuitTrace.Hit(ctx.Guid, "voyage: to the harbour first");
+                _log.LogInformation("[VOYAGE] {Name} goes to the harbour at ({X:F0},{Y:F0}) first, {D:F0} yd", ctx.Name, h.X, h.Y, Yards(snap, h));
+            }
+            else id.WedgeBackoffUntil = now.AddSeconds(20);
+            ctx.Failure = null;
+            return StepResult.Block("voyage:held-up");
+        }
+        ctx.Grind = null;
+        if (sea.Via is { } via && snap.MapId is 0 or 1 && (via.Map != snap.MapId || Yards(snap, via) <= HarbourYards)) id.Overseas = sea = sea with { Via = null };
+        if (sea.Via is { } pier)
+        {
+            CircuitTrace.Hit(ctx.Guid, "voyage: MOVE_TO the harbour");
+            ctx.SetStep("voyage-harbour");
+            return StepResult.Send(new BridgeCommand("MOVE_TO", new { mapId = pier.Map, x = pier.X, y = pier.Y, z = pier.Z }), "TASK_COMPLETE", TimeSpan.FromMinutes(20));
+        }
+        CircuitTrace.Hit(ctx.Guid, "voyage: MOVE_TO over the sea", sea.To.Map);
+        ctx.SetStep("voyage");
+        return StepResult.Send(new BridgeCommand("MOVE_TO", new { mapId = sea.To.Map, x = sea.To.X, y = sea.To.Y, z = sea.To.Z }), "TASK_COMPLETE", TimeSpan.FromMinutes(15));
+    }
+
+    /// <summary>Is it time to look for work over the sea? Alone, nothing left here that is worth the hunt.</summary>
+    private bool SetsSail(BotContext ctx, BotStateSnapshot snap, float huntLevel, DateTime now)
+    {
+        if (!ctx.NormalRules || _quests is not { IsLoaded: true } || ctx.Identity is not { } id || id.IsGrouped || ctx.GroupOrder.IsActive || ctx.Level < VoyageFromLevel || snap.MapId is not (0 or 1)
+            || huntLevel > ctx.Level - 3 || id.OverseasNotBefore is DateTime rest && now < rest) return false;   // cb:fold most of the time; setting out probes
+        var team = ZoneSafetyMap.TeamFromFaction(id.Faction);
+        var land = QuestPlanner.LandOverTheSea(QuestPlanner.Pickable(_quests, id), snap.MapId, ctx.Level,
+            (map, x, y) => _safety.IsNearEnemyGuardCell(map, x, y, team, 400f) || id.FellHere(map, x, y, 2),
+            // Work here is what the next walks can lead to, and what is not in the log already.
+            q => ctx.QuestLog?.ContainsKey(q.QuestId) != true && QuestPlanner.InReach(q, snap.X, snap.Y, snap.MapId, QuestPlanner.WidestReach(ctx)), out string why);
+        if (land is not { } l)
+        {
+            CircuitTrace.Hit(ctx.Guid, "voyage: nothing better over the sea");
+            id.OverseasNotBefore = now.AddMinutes(30);
+            _log.LogInformation("[VOYAGE] {Name} (level {Level}) stays on map {Map}, hunting ground of level {Hunt:F0}: {Why}", ctx.Name, ctx.Level, snap.MapId, huntLevel, why);
+            return false;
+        }
+        CircuitTrace.Hit(ctx.Guid, "voyage: sets out", l.Quests);
+        id.Overseas = (l.Place, now + VoyageTime, 0, null);
+        id.ClearGrindRelocate();
+        _log.LogInformation("[VOYAGE] {Name} (level {Level}) has nothing left on map {Map}, hunting ground of level {Hunt:F0}: over the sea to ({X:F0},{Y:F0}) on map {To}, {N} quests around it",
+            ctx.Name, ctx.Level, snap.MapId, huntLevel, l.Place.X, l.Place.Y, l.Place.Map, l.Quests);
+        return true;
+    }
+
     public StepResult PlanNext(BotContext ctx, BotStateSnapshot snap)
     {
+        if (Sail(ctx, snap, DateTime.UtcNow) is { } leg) return leg;
         // [GRIND-HUB] C++ already tells us the decisive fact after three wildcard scans:
         // GRIND_BLOCKED reason=no_target. QuestPlanner consumes that signal for objective grinds,
         // but filler Grinding historically ignored it (ctx.Failure stayed set forever) and waited
@@ -261,6 +346,9 @@ public sealed class GrindPlanner : IBotPlanner
             // worst case is exactly the status quo.
             if (ctx.Identity is { } rid)
             {   // cb:fold identity gate, every inner arm probed
+                // Who died here does not go on hunting here: Mordcaller (17), Haldbeard (16) and Lostearth (16) died three and four times at one spot
+                // within ten minutes, the hunt began where they had risen (Dec 28, 2026, 21:27 to 21:44, FAULTS 167).
+                bool fell = ctx.NormalRules && rid.FellHere(snap.MapId, snap.X, snap.Y, 1);
                 if (rid.GrindRelocating && ctx.Failure is { CommandType: "MOVE_TO" } rf)
                 {
                     CircuitTrace.HitNote(ctx.Guid, "grind-relocate: leg failed, arming in place", rf.Reason);
@@ -277,10 +365,26 @@ public sealed class GrindPlanner : IBotPlanner
                         ctx.RecordDeadGrindCell(rid.GrindRelocateX, rid.GrindRelocateY);
                     }
                     // No way from here: the same ground was chosen again every three minutes, six times (Xanstrider, Dec 28, 2026, 16:29 to 16:45).
-                    if (rf.Reason == "no_way") ctx.RecordDeadGrindCell(rid.GrindRelocateX, rid.GrindRelocateY);
+                    if (rf.Reason == "no_way" || fell) ctx.RecordDeadGrindCell(rid.GrindRelocateX, rid.GrindRelocateY);
                     if (ctx.NormalRules && rf.Reason == "path_unsafe") ctx.OnlyDeadlyWaysUtc = DateTime.UtcNow;
+                    bool refused = ctx.NormalRules && rf.Reason is "too_strong" or "no_way" or "path_unsafe" or "no_path" && !rf.StartIsolated;
+                    if (refused) ctx.RecordRefusedGround(rid.GrindRelocateX, rid.GrindRelocateY, now);   // cb:fold the branch below names it
                     rid.ClearGrindRelocate();
                     ctx.Failure = null;
+                    if (fell)
+                    {
+                        CircuitTrace.Hit(ctx.Guid, "grind-relocate: died here, another place instead of this one");
+                        rid.GrindRelocateCooldownUntil = null;
+                        _log.LogInformation("[GRIND] {Name} relocate leg failed ({Reason}), died here - looks for another place", ctx.Name, rf.Reason);
+                        return StepResult.Wait();
+                    }
+                    if (refused && (now - ctx.LastKillUtc).TotalSeconds > KillRecencySec && ctx.MayAskForAnother(now))
+                    {
+                        CircuitTrace.HitNote(ctx.Guid, "grind-relocate: refused, and nothing to hunt here, the next place at once", rf.Reason);
+                        rid.GrindRelocateCooldownUntil = null;
+                        _log.LogInformation("[GRIND] {Name} relocate leg failed ({Reason}), nothing to hunt here - looks for another place", ctx.Name, rf.Reason);
+                        return StepResult.Wait();
+                    }
                     _log.LogInformation("[GRIND] {Name} relocate leg failed ({Reason}) — arming grind in place",
                         ctx.Name, rf.Reason);
                 }
@@ -302,9 +406,9 @@ public sealed class GrindPlanner : IBotPlanner
                         return StepResult.Wait();   // C++ is still walking the relocate leg
                     }
                 }
-                else if (rid.GrindLockUntil is DateTime rgl && DateTime.UtcNow < rgl
-                    && (DateTime.UtcNow - ctx.LastKillUtc).TotalSeconds > KillRecencySec
-                    && !(rid.GrindRelocateCooldownUntil is DateTime rcd && DateTime.UtcNow < rcd)
+                else if ((fell || rid.GrindLockUntil is DateTime rgl && DateTime.UtcNow < rgl
+                    && (DateTime.UtcNow - ctx.LastKillUtc).TotalSeconds > KillRecencySec)
+                    && !(rid.GrindRelocateCooldownUntil is DateTime rcd && DateTime.UtcNow < rcd && !(fell && StillWhereItFell(ctx.Identity.LastDeathTime, rcd.AddMinutes(-WalkCooldownMin), DateTime.UtcNow)))
                     && _safety.IsLoaded)
                 {
                     CircuitTrace.Hit(ctx.Guid, "grind-relocate: attempt window opened");
@@ -319,6 +423,7 @@ public sealed class GrindPlanner : IBotPlanner
                         highOffset: 2 - easier, dangerCeil: 3 - easier, minSpawn: ctx.NormalRules ? GroundCrowd : 1, onLand: ctx.NormalRules,
                         reject: (wx, wy) =>
                             ctx.IsDeadGrindCell(wx, wy)
+                            || ctx.IsRefusedGround(wx, wy, now)
                             || rid.IsPathBlacklisted(wx, wy)
                             || rid.FellHere(snap.MapId, wx, wy, 1)
                             || _safety.IsEnemyGuardCell(snap.MapId, wx, wy, rteam)
@@ -340,6 +445,7 @@ public sealed class GrindPlanner : IBotPlanner
                             highOffset: 2 - easier, dangerCeil: 3 - easier, minSpawn: crowd, onLand: true,
                             reject: (wx, wy) =>
                                 ctx.IsDeadGrindCell(wx, wy)
+                                || ctx.IsRefusedGround(wx, wy, now)
                                 || rid.IsPathBlacklisted(wx, wy)
                                 || rid.FellHere(snap.MapId, wx, wy, 1)
                                 || _safety.IsEnemyGuardCell(snap.MapId, wx, wy, rteam)
@@ -348,6 +454,7 @@ public sealed class GrindPlanner : IBotPlanner
                                 || _safety.GetMaxCreatureLevelOnPath(snap.MapId, snap.X, snap.Y, wx, wy, rteam) > ctx.Level + WalkRiskCeil
                                 || (wx - snap.X) * (wx - snap.X) + (wy - snap.Y) * (wy - snap.Y) < RelocateMinDist * RelocateMinDist);
                     }
+                    if (SetsSail(ctx, snap, cell is { } best && best.DistYards >= RelocateMinDist ? best.AvgLevel : 0f, now) && Sail(ctx, snap, now) is { } first) return first;
                     if (cell is { } c && c.DistYards >= RelocateMinDist)
                     {
                         CircuitTrace.Hit(ctx.Guid, "grind-relocate: safe cell found, MOVE_TO issued", c.DistYards);

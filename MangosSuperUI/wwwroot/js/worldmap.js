@@ -21,44 +21,11 @@
     var tileOverlays = [];
     var tileIndex = [];
     var spawnLayer = null;
-    var clickMarker = null;
-    var clickWorldCoords = null;
-    var selectedEntry = null;
-    var catalog = [];
-    var heightAvailable = false;
-    var selectedOrientation = 0; // radians
-    var selectedOrientDir = 'N';
-
-    // WoW orientation: 0 = north (+X), counter-clockwise
-    // Compass directions → radians
-    var DIR_RADIANS = {
-        'N': 0,
-        'NW': Math.PI / 4,
-        'W': Math.PI / 2,
-        'SW': 3 * Math.PI / 4,
-        'S': Math.PI,
-        'SE': 5 * Math.PI / 4,
-        'E': 3 * Math.PI / 2,
-        'NE': 7 * Math.PI / 4
-    };
-
-    // CSS needle rotation: 0deg = pointing up (N). Clockwise rotation for visual.
-    var DIR_NEEDLE_DEG = {
-        'N': 0,
-        'NE': 45,
-        'E': 90,
-        'SE': 135,
-        'S': 180,
-        'SW': 225,
-        'W': 270,
-        'NW': 315
-    };
 
     // ── Init ──
     $(document).ready(function () {
         initMap();
         loadAvailableMaps();
-        loadCatalog();
         bindEvents();
     });
 
@@ -89,8 +56,7 @@
         });
 
         map.on('click', function (e) {
-            var w = latLngToWorld(e.latlng);
-            setClickLocation(w.x, w.y, e.latlng);
+            openPointPopup(e.latlng);
         });
 
         switchMap('Azeroth');
@@ -100,6 +66,7 @@
         currentMapKey = mapKey;
         var def = MAP_DEFS[mapKey];
         if (!def) return;
+        map.closePopup();
 
         $('.wm-map-btn').removeClass('active');
         $('.wm-map-btn').filter(function () {
@@ -189,7 +156,6 @@
     function resolveHeight(mapId, worldX, worldY, callback) {
         $.getJSON('/WorldMap/GetHeight', { map: mapId, x: worldX, y: worldY }, function (data) {
             if (data.z !== null && data.z !== undefined) {
-                heightAvailable = true;
                 callback(data.z);
             } else {
                 callback(null);
@@ -200,129 +166,43 @@
     }
 
     // ══════════════════════════════════════════════════════════
-    //  CLICK TO PLACE
+    //  CLICK A POINT — where it is, and a way down into it
     // ══════════════════════════════════════════════════════════
 
-    function setClickLocation(worldX, worldY, latlng) {
-        var mapId = MAP_DEFS[currentMapKey].mapId;
+    function openPointPopup(latlng) {
+        var w = latLngToWorld(latlng);
+        var def = MAP_DEFS[currentMapKey];
+        var canExplore = !!exploreUrl(w);
 
-        clickWorldCoords = {
-            x: worldX,
-            y: worldY,
-            z: 0,
-            map: mapId
-        };
+        var $body = $('<div>').html(
+            '<div class="wm-popup-title">' + escHtml(def.label || currentMapKey) + '</div>' +
+            '<div class="wm-popup-detail">X: ' + w.x.toFixed(1) + ' &nbsp; Y: ' + w.y.toFixed(1) +
+            (def.mapId >= 0 ? ' &nbsp; Z: <span class="wm-popup-z">…</span>' : '') + '</div>' +
+            (canExplore ? '<div class="wm-popup-actions"><button type="button"><i class="fa-solid fa-horse"></i> Explore in 3D</button></div>' : ''));
 
-        // Show immediately with Z pending
-        updateClickDisplay(worldX, worldY, null);
+        $body.find('button').on('click', function () { window.location.href = exploreUrl(w); });
 
-        if (clickMarker) {
-            clickMarker.setLatLng(latlng);
-        } else {
-            clickMarker = L.circleMarker(latlng, {
-                radius: 8,
-                color: '#3b82c4',
-                fillColor: '#3b82c4',
-                fillOpacity: 0.7,
-                weight: 2
-            }).addTo(map);
-        }
+        L.popup({ maxWidth: 280 }).setLatLng(latlng).setContent($body[0]).openOn(map);
 
-        updatePlaceButton();
-
-        // Resolve Z from heightmap
-        if (mapId >= 0) {
-            resolveHeight(mapId, worldX, worldY, function (z) {
-                if (clickWorldCoords &&
-                    Math.abs(clickWorldCoords.x - worldX) < 0.01 &&
-                    Math.abs(clickWorldCoords.y - worldY) < 0.01) {
-
-                    clickWorldCoords.z = (z !== null) ? z : 0;
-                    updateClickDisplay(worldX, worldY, z);
-                }
+        if (def.mapId >= 0) {
+            resolveHeight(def.mapId, w.x, w.y, function (z) {
+                $body.find('.wm-popup-z').text(z === null || z === undefined ? 'unknown' : z.toFixed(1));
             });
         }
     }
 
-    function updateClickDisplay(worldX, worldY, z) {
-        var zText;
-        if (z === null || z === undefined) {
-            zText = '<span class="wm-z-pending">resolving…</span>';
-        } else {
-            zText = '<strong>' + z.toFixed(1) + '</strong>';
-        }
+    // World Editor link for a world position; null when this map has no id or the point is off the grid.
+    function exploreUrl(w) {
+        var def = MAP_DEFS[currentMapKey];
+        if (!def || def.mapId < 0) return null;
 
-        $('#clickCoords').html(
-            'X: <strong>' + worldX.toFixed(1) + '</strong> &nbsp; ' +
-            'Y: <strong>' + worldY.toFixed(1) + '</strong> &nbsp; ' +
-            'Z: ' + zText + '<br>' +
-            'Map: <strong>' + escHtml(MAP_DEFS[currentMapKey].label || currentMapKey) + '</strong> (' + MAP_DEFS[currentMapKey].mapId + ')'
-        );
-        $('#clickInfo .wm-click-label').text('Placement coordinates');
-    }
+        // Same formula as HeightMapService: gridX = floor(32 - worldX / 533.33), gridY from worldY
+        var gridX = Math.floor(32 - w.x / TILE_YARDS);
+        var gridY = Math.floor(32 - w.y / TILE_YARDS);
+        if (gridX < 0 || gridX > 63 || gridY < 0 || gridY > 63) return null;
 
-    function updatePlaceButton() {
-        var canPlace = clickWorldCoords !== null && selectedEntry !== null;
-        $('#btnPlace').prop('disabled', !canPlace);
-
-        if (canPlace) {
-            var obj = catalog.find(function (c) { return c.entry === selectedEntry; });
-            $('#btnPlace').html(
-                '<i class="fa-solid fa-map-pin"></i> Place "' +
-                escHtml(obj ? obj.name : '#' + selectedEntry) + '"'
-            );
-        } else {
-            $('#btnPlace').html('<i class="fa-solid fa-map-pin"></i> Place Object');
-        }
-    }
-
-    function doPlace() {
-        if (!clickWorldCoords || !selectedEntry) return;
-
-        var payload = {
-            entry: selectedEntry,
-            map: clickWorldCoords.map,
-            x: clickWorldCoords.x,
-            y: clickWorldCoords.y,
-            z: clickWorldCoords.z,
-            orientation: selectedOrientation
-        };
-
-        $('#btnPlace').prop('disabled', true).text('Placing...');
-
-        $.ajax({
-            url: '/WorldMap/PlaceObject',
-            method: 'POST',
-            contentType: 'application/json',
-            data: JSON.stringify(payload),
-            success: function (res) {
-                if (res.success) {
-                    // Use the server-resolved Z (may differ if client sent 0 and server resolved it)
-                    var finalZ = (res.z !== undefined && res.z !== null) ? res.z : payload.z;
-
-                    addSpawnMarker({
-                        guid: res.guid,
-                        entry: payload.entry,
-                        name: catalog.find(function (c) { return c.entry === payload.entry; })?.name || '?',
-                        type: 0,
-                        x: payload.x,
-                        y: payload.y,
-                        z: finalZ
-                    }, true);
-
-                    // Update the click display with the final Z
-                    updateClickDisplay(payload.x, payload.y, finalZ);
-
-                    updatePlaceButton();
-                } else {
-                    alert('Place failed: ' + (res.error || 'unknown'));
-                }
-            },
-            error: function (xhr) {
-                alert('Error: ' + (xhr.responseJSON?.error || xhr.statusText));
-                updatePlaceButton();
-            }
-        });
+        return '/WorldEditor?mapId=' + def.mapId + '&gridX=' + gridX + '&gridY=' + gridY +
+            '&worldX=' + w.x.toFixed(1) + '&worldY=' + w.y.toFixed(1);
     }
 
     // ══════════════════════════════════════════════════════════
@@ -394,45 +274,6 @@
     }
 
     // ══════════════════════════════════════════════════════════
-    //  CATALOG
-    // ══════════════════════════════════════════════════════════
-
-    function loadCatalog() {
-        $.getJSON('/WorldMap/Catalog', function (data) {
-            catalog = data.objects || [];
-            renderCatalog(catalog);
-        });
-    }
-
-    function renderCatalog(items) {
-        var $list = $('#catalogList');
-        $list.empty();
-
-        if (items.length === 0) {
-            $list.append('<li style="padding:10px;color:var(--text-muted);font-size:12.5px;">No custom objects found</li>');
-            return;
-        }
-
-        items.forEach(function (obj) {
-            var isSelected = obj.entry === selectedEntry;
-            var $li = $('<li class="wm-catalog-item' + (isSelected ? ' selected' : '') + '">')
-                .attr('data-entry', obj.entry)
-                .append('<span class="wm-cat-entry">#' + obj.entry + '</span>')
-                .append('<span class="wm-cat-name">' + escHtml(obj.name) + '</span>')
-                .append('<span class="wm-cat-type">T' + obj.type + '</span>');
-
-            $li.on('click', function () {
-                selectedEntry = obj.entry;
-                $('.wm-catalog-item').removeClass('selected');
-                $li.addClass('selected');
-                updatePlaceButton();
-            });
-
-            $list.append($li);
-        });
-    }
-
-    // ══════════════════════════════════════════════════════════
     //  MAP SELECTOR
     // ══════════════════════════════════════════════════════════
 
@@ -453,20 +294,29 @@
                 return a.name.localeCompare(b.name);
             });
 
+            var $more = $('<select class="wm-map-btn" title="Dungeons, raids and other maps">')
+                .append('<option value="" disabled selected>Dungeons &amp; other maps…</option>')
+                .on('change', function () { switchMap(this.value); $(this).addClass('active'); });
+
             maps.forEach(function (m) {
                 if (!MAP_DEFS[m.name]) {
                     MAP_DEFS[m.name] = { folder: m.name, mapId: -1, label: m.name };
                 }
 
+                // The two continents are buttons; dungeons, raids and the rest share a list
+                if (priority.indexOf(m.name) < 0) {
+                    $('<option>').val(m.name).text(MAP_DEFS[m.name].label || m.name).appendTo($more);
+                    return;
+                }
                 var active = m.name === currentMapKey ? ' active' : '';
-                var $btn = $('<button class="wm-map-btn' + active + '">')
+                $('<button class="wm-map-btn' + active + '">')
                     .data('map', m.name)
-                    .html(escHtml(MAP_DEFS[m.name].label || m.name) +
-                        ' <span style="opacity:0.5;font-size:11px;">(' + m.tileCount + ')</span>');
-
-                $btn.on('click', function () { switchMap(m.name); });
-                $sel.append($btn);
+                    .text(MAP_DEFS[m.name].label || m.name)
+                    .on('click', function () { $more.val(''); switchMap(m.name); })
+                    .appendTo($sel);
             });
+
+            if ($more.children().length > 1) $sel.append($more);
         });
     }
 
@@ -475,42 +325,7 @@
     // ══════════════════════════════════════════════════════════
 
     function bindEvents() {
-        $('#btnPlace').on('click', doPlace);
         $('#chkShowCustom, #chkShowBase').on('change', refreshSpawns);
-
-        $('#catalogSearch').on('input', function () {
-            var q = $(this).val().toLowerCase();
-            if (!q) { renderCatalog(catalog); return; }
-            var filtered = catalog.filter(function (obj) {
-                return obj.name.toLowerCase().indexOf(q) >= 0 ||
-                    String(obj.entry).indexOf(q) >= 0;
-            });
-            renderCatalog(filtered);
-        });
-
-        // Compass orientation buttons
-        $('.wm-compass-btn').on('click', function () {
-            var dir = $(this).attr('data-dir');
-            if (!dir || DIR_RADIANS[dir] === undefined) return;
-
-            selectedOrientDir = dir;
-            selectedOrientation = DIR_RADIANS[dir];
-
-            // Update button selection
-            $('.wm-compass-btn').removeClass('selected');
-            $(this).addClass('selected');
-
-            // Update needle
-            var $needle = $('#compassNeedle');
-            $needle.addClass('visible');
-            $needle.css('transform', 'translate(-50%, -100%) rotate(' + DIR_NEEDLE_DEG[dir] + 'deg)');
-
-            // Update label
-            $('#orientValue').text(dir + ' — ' + selectedOrientation.toFixed(2) + ' rad');
-        });
-
-        // Init needle to N
-        $('#compassNeedle').addClass('visible').css('transform', 'translate(-50%, -100%) rotate(0deg)');
 
         // ── 3D Explore: drag horse onto map to enter World Viewer ──
         initExploreButton();
@@ -527,16 +342,16 @@
         // Create the horse button
         var btn = document.createElement('div');
         btn.id = 'exploreBtn';
-        btn.innerHTML = '<i class="fa-solid fa-horse"></i>';
-        btn.title = 'Drag onto map to explore in 3D';
+        btn.innerHTML = '<i class="fa-solid fa-horse"></i><span style="font-size:12.5px;font-weight:600;">Drag me onto the map to explore in 3D</span>';
         btn.style.cssText =
             'position:absolute;bottom:12px;right:12px;z-index:1000;' +
-            'width:40px;height:40px;border-radius:8px;' +
+            'height:40px;padding:0 14px;gap:10px;border-radius:8px;' +
             'background:rgba(20,24,32,0.92);border:1px solid rgba(255,255,255,0.15);' +
             'color:#e8a840;font-size:18px;' +
             'display:flex;align-items:center;justify-content:center;' +
             'cursor:grab;user-select:none;transition:transform 0.15s, box-shadow 0.15s;';
         mapContainer.appendChild(btn);
+        L.DomEvent.disableClickPropagation(btn); // a click on the horse is not a click on the map
 
         // Tooltip label (shown during drag)
         var label = document.createElement('div');
@@ -638,31 +453,9 @@
                 e.clientY - mapRect.top
             );
             var latlng = map.containerPointToLatLng(containerPoint);
-            var w = latLngToWorld(latlng);
-            var def = MAP_DEFS[currentMapKey];
-            var mapId = def ? def.mapId : 0;
-
-            if (mapId < 0) {
-                alert('Cannot explore this map — no mapId configured for ' + currentMapKey);
-                return;
-            }
-
-            // Compute grid coordinates (same formula as HeightMapService)
-            // gridX = gy = floor(32 - worldX / 533.33)  (first field in filename)
-            // gridY = gx = floor(32 - worldY / 533.33)  (second field in filename)
-            var gridX = Math.floor(32 - w.x / TILE_YARDS);
-            var gridY = Math.floor(32 - w.y / TILE_YARDS);
-
-            if (gridX < 0 || gridX > 63 || gridY < 0 || gridY > 63) {
-                alert('Location is outside the valid map grid');
-                return;
-            }
-
-            // Navigate to the World Viewer with coordinates
-            var url = '/WorldEditor?mapId=' + mapId +
-                '&gridX=' + gridX + '&gridY=' + gridY +
-                '&worldX=' + w.x.toFixed(1) + '&worldY=' + w.y.toFixed(1);
-            window.location.href = url;
+            var url = exploreUrl(latLngToWorld(latlng));
+            if (url) window.location.href = url;
+            else alert('This spot cannot be opened in 3D');
         });
 
         // Cancel on pointer leave without release

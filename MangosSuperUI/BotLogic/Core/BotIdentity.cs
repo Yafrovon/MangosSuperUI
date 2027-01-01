@@ -159,6 +159,11 @@ public class BotIdentity
     // --- Spell/training tracking ---
     public HashSet<int> KnownSpellIds { get; set; } = new();
     public bool HasUnlearnedSpells { get; set; }
+    /// <summary>Since when there has been a lesson this one can pay. In bot_memory: the hour a lone pupil of a party waits began anew with every restart, and
+    /// Torhoof, who heals party H, had no Ancestral Spirit at level 15 (Dec 29, 2026, FAULTS 218).</summary>
+    internal DateTime? PupilSinceUtc { get; set; }
+    /// <summary>The level of the last visit to a trainer; what could not be paid then is no reason for a second trip of the whole party (FAULTS 243).</summary>
+    internal int TaughtAtLevel { get; set; }
     public int TicksSinceLastTrained { get; set; }
     public uint TrainingCostNeeded { get; set; } = 0;     // Session 45: full training bill owed at last trainer visit
     public float GroupAnchorRadius { get; set; } = 10f;   // Session 45: grind radius for the current errand anchor
@@ -278,7 +283,29 @@ public class BotIdentity
     /// QuestPlanner when the batch exhausts WITH active deferrals; honored by GoalSelector (which
     /// still lets death/heal/vendor recovery preempt). Expires by clock. Null = no lock.
     /// </summary>
-    public DateTime? GrindLockUntil { get; set; }
+    public DateTime? GrindLockUntil
+    {
+        get => _grindLockUntil;
+        set
+        {
+            if (value != null && !(_grindLockUntil is { } was && was > DateTime.UtcNow)) GrindLockSince = DateTime.UtcNow;   // cb:fold a new lock begins
+            _grindLockUntil = value;
+        }
+    }
+    private DateTime? _grindLockUntil;
+    /// <summary>When the lock that holds now, or held last, began.</summary>
+    internal DateTime GrindLockSince { get; private set; }
+
+    /// <summary>How often a quest giver has said no to this one, by quest.</summary>
+    private readonly Dictionary<int, int> _refused = new();
+
+    /// <summary>When to ask again for a quest the server has just refused. Always after two minutes, Darbrook walked 66 times in six hours to a dwarf whose
+    /// quest has a condition our graph does not know, and earned nothing at all in the last half hour of it (Dec 29, 2026, 00:23, FAULTS 176).</summary>
+    internal TimeSpan AskAgainIn(int questId)
+    {
+        int times = _refused[questId] = _refused.GetValueOrDefault(questId) + 1;
+        return TimeSpan.FromMinutes(times switch { 1 => 2, 2 => 20, 3 => 60, _ => 240 });
+    }
 
     /// <summary>
     /// Spacing between grind-lock EARLY-RELEASE attempts (FINDING_003 fix hardening). GoalSelector's
@@ -288,6 +315,16 @@ public class BotIdentity
     /// Null = no attempt yet / free to release.
     /// </summary>
     public DateTime? GrindLockReleaseCooldownUntil { get; set; }
+    /// <summary>When a hunt was last broken off early for a quest.</summary>
+    internal DateTime GrindLockFreedUtc { get; set; }
+    /// <summary>The hunt was broken off for a quest, and there was none after all: not again before this lock is over. Nine of 21 were such in nine hours, and Valgrim began the same
+    /// walk of 1,600 yards five times in 22 minutes (main world, Dec 30, 2026, 06:30 to 06:52, FAULTS 273).</summary>
+    internal bool FreedForNothing(DateTime now)
+    {
+        if (!NormalRules || now - GrindLockFreedUtc > TimeSpan.FromSeconds(15)) return false;
+        GrindLockReleaseCooldownUntil = GrindLockUntil;
+        return true;
+    }
 
     /// <summary>
     /// Set by the brain's no-progress circuit breaker (BotBrain.TryBreakWedgeAsync) when a bot has made
@@ -400,6 +437,11 @@ public class BotIdentity
     public DateTime? GrindHubJumpCooldownUntil { get; set; }
     public int GrindHubJumpRotation { get; set; }
 
+    /// <summary>On the way over the sea, to a land with work for our level (FAULTS 198): where to, until when, and how often the way has failed.</summary>
+    internal (Vec4 To, DateTime Until, int Fails, Vec4? Via)? Overseas { get; set; }      // Via: the harbour, when no road leads there on foot
+    /// <summary>The next such journey is thought of only then.</summary>
+    internal DateTime? OverseasNotBefore { get; set; }
+
     /// <summary>Clear all grind-relocation phase flags (relocate finished or aborted).</summary>
     public void ClearGrindRelocate()
     {
@@ -420,11 +462,13 @@ public class BotIdentity
     {
         var now = DateTime.UtcNow;
         var expired = DeferredQuestIds
-            .Where(kv => kv.Value.IsExpired(now, Level))
+            .Where(kv => GivenUp.TryGetValue(kv.Key, out int from) ? Level >= from : kv.Value.IsExpired(now, Level) || NormalRules && (kv.Value.RequiredLevel.HasValue || Beaten.TryGetValue(kv.Key, out var b) && b.Level < Level))
             .Select(kv => kv.Key)
             .ToList();
         foreach (var id in expired)
             DeferredQuestIds.Remove(id);
+        foreach (var old in GivenUp.Where(g => Level >= g.Value).Select(g => g.Key).ToList()) GivenUp.Remove(old);   // cb:fold as the line above
+        foreach (var old in Beaten.Where(b => b.Value.Level < Level).Select(b => b.Key).ToList()) Beaten.Remove(old);   // forgotten with the level, or whatever puts it aside next would not hold
     }
 
     /// <summary>
@@ -438,12 +482,99 @@ public class BotIdentity
         QuestDeferralCounts[questId] = count + 1;
     }
 
+    internal static readonly TimeSpan RefusedWayFor = TimeSpan.FromMinutes(45);
+
+    /// <summary>What was put aside for its way only, asked from far off, counts again for whoever stands near the place after all. Rendblade had three finished quests for one druid in Moonglade, "no way" from the
+    /// coast an hour before, came there by the own spell for a lesson, stood 170 yards from that druid and went home with all three (main world, Dec 30, 2026, 11:41, FAULTS 288). Refused again from
+    /// here it stays aside: then the way was asked from near.</summary>
+    internal List<int> NearNow(Vec4 here)
+    {
+        static float Far(Vec4 a, Vec4 b) => a.Map == b.Map ? a.Pos.Dist2D(b.Pos) : float.MaxValue;
+        return DeferredQuestIds.Where(q => q.Value.Way is { } w && Far(here, w.To) <= 400f && Far(w.From, w.To) >= 1200f).Select(q => q.Key).ToList();
+    }
+
+    internal List<int> LiftWhatIsNearNow(Vec4 here)
+    {
+        var near = NearNow(here);
+        foreach (var quest in near) DeferredQuestIds.Remove(quest);
+        return near;
+    }
+
+    /// <summary>Quests that beat us at this level: how often without getting any further, and how far we were.</summary>
+    public Dictionary<int, (int Times, int Level, int Gained)> Beaten { get; } = new();
+
+    /// <summary>How often a quest has beaten one alone, over all levels, and from which level on it counts again. Up to four defeats 40 to 55 of 100 further tries finished the quest, one level
+    /// more or not; after the fifth 13, with 1.7 deaths each; three levels and more after the last defeat 56 to 83 again. "The Guns of Northwatch" killed nine characters 155 times in two days,
+    /// twice a level each (main world, Dec 28 to 30, 2026, 618 tries, FAULTS 314).</summary>
+    internal Dictionary<int, int> Defeats { get; } = new();
+    internal Dictionary<int, int> GivenUp { get; } = new();
+    internal const int DefeatsAtMost = 5, LevelsForAnotherTry = 3;
+
+    /// <summary>Counts a defeat; true = that was enough, the quest rests until three levels more.</summary>
+    internal bool CountDefeat(int questId)
+    {
+        if (!NormalRules || IsGrouped) return false;
+        int times = Defeats[questId] = Defeats.GetValueOrDefault(questId) + 1;
+        if (times < DefeatsAtMost) return false;
+        CircuitTrace.Hit(Guid, "identity: beaten too often, the quest rests for levels", questId);
+        RestsUntil(questId, Level + LevelsForAnotherTry);
+        return true;
+    }
+
+    /// <summary>Places the Core has refused one alone the way to at this level ("too_strong"), and how often. Of the trips of 600 yards and more 32 of 100 arrived; after one refusal 16, after two 7,
+    /// after four 1, and waiting for hours did not help. 613 such trips from the third on took 59 hours of the 480 of the twenty: finished quests came up again every quarter of an hour, and
+    /// Rendblade walked twenty minutes to the same giver again and again (main world, Dec 30 and 31, 2026, measure/second_try.py, FAULTS 325).</summary>
+    internal List<(float X, float Y, int Map, int Level, int Times)> RefusedPlaces { get; } = new();
+    internal const int RefusalsAtMost = 2;
+    internal const float SamePlaceYards = 100f;
+
+    /// <summary>Counts a refusal; true = that was enough, whatever leads there rests until the next level.</summary>
+    internal bool CountRefusal(Vec4 to, bool inParty = false)
+    {
+        if (!NormalRules || IsGrouped && !inParty) return false;
+        RefusedPlaces.RemoveAll(r => r.Level != Level);
+        int at = RefusedPlaces.FindIndex(r => r.Map == to.Map && to.Pos.Dist2D(new Vec3(r.X, r.Y, 0)) < SamePlaceYards);
+        int times = at < 0 ? 1 : RefusedPlaces[at].Times + 1;
+        if (at < 0) RefusedPlaces.Add((to.X, to.Y, to.Map, Level, times)); else RefusedPlaces[at] = RefusedPlaces[at] with { Times = times };   // cb:fold bookkeeping of the line above
+        if (times < RefusalsAtMost) return false;
+        CircuitTrace.Hit(Guid, "identity: refused the way there again, until the next level", times);
+        return true;
+    }
+
+    internal void RestsUntil(int questId, int level)
+    {
+        GivenUp[questId] = level;
+        DeferredQuestIds[questId] = QuestDeferral.LevelBased(level);
+    }
+
+    /// <summary>How long a quest rests that beat one alone: as before the first two times, then twice as long each time, four hours at most. Something counted since, or
+    /// a level more, and it begins anew. The first try finished 36 % of the quests, the one after six defeats 9, and a quarter of all time on quests, 61 of 245 hours,
+    /// went into those; they came every 15 to 20 minutes (main world, Dec 28 20:00 to Dec 29, 2026, 20:33, measure/tries.py, FAULTS 253).</summary>
+    public TimeSpan RestAfter(int questId, TimeSpan first, int gained, bool finished = false)
+    {
+        if (!NormalRules || IsGrouped || finished) return first;
+        var was = Beaten.GetValueOrDefault(questId);
+        int times = was.Level == Level && gained <= was.Gained ? was.Times : 0;
+        Beaten[questId] = (times + 1, Level, gained);
+        var rest = TimeSpan.FromMinutes(Math.Max(first.TotalMinutes, Math.Min(240, first.TotalMinutes * (1 << Math.Clamp(times - 1, 0, 4)))));
+        CircuitTrace.Hit(Guid, "identity: beaten by a quest, minutes of rest", (float)rest.TotalMinutes);
+        return rest;
+    }
+
     /// <summary>
     /// Defer a quest until bot reaches a safe level (level-gated). Used for PATH_UNSAFE.
     /// Bot won't retry until it's within SAFETY_MARGIN levels of the danger.
     /// </summary>
     public void DeferQuestUntilLevel(int questId, int dangerLevel, int safetyMargin = 3)
     {
+        // Normal rules: one refused way is no judgement on the quest for levels to come. From elsewhere, or by the road around, it may be open in an hour. The twenty
+        // alone carried 144 such locks, up to level 52, 27 of them on finished quests nobody handed in (main world, Dec 29, 2026, FAULTS 252).
+        if (NormalRules)
+        {
+            CircuitTrace.Hit(Guid, "identity: refused way, quest aside for a while", questId);
+            DeferredQuestIds[questId] = QuestDeferral.TimeBased(DateTime.UtcNow + RefusedWayFor);
+            return;
+        }
         int requiredLevel = Math.Max(1, dangerLevel - safetyMargin);
         DeferredQuestIds[questId] = QuestDeferral.LevelBased(requiredLevel);
     }
@@ -587,8 +718,37 @@ public class BotIdentity
     internal List<(float X, float Y, int Map, DateTime Utc)> Fallen { get; } = new();
     internal static readonly TimeSpan FallenFor = TimeSpan.FromMinutes(45);
     internal const float FallenYards = 120f;
+    /// <summary>Places that beat the party: closed until its weakest is two levels higher than on that day. For four hours they were, and party H fell in the same caves at 16:46, 21:37 and 02:25, party A in
+    /// the same keep at 08:18 and 12:52, each at the level of before; 14 of 21 wipes in 48 hours came where the party had been wiped out already (main world, Dec 30, 2026, FAULTS 295).</summary>
+    internal List<(float X, float Y, int Map, int UntilLevel, DateTime Until)> Shunned { get; } = new();
+    internal static readonly TimeSpan ShunnedAtMost = TimeSpan.FromDays(3);
+    internal void Shun(Vec4 at, int weakest, DateTime now)
+    {
+        Shunned.RemoveAll(s => now >= s.Until || weakest >= s.UntilLevel);
+        if (weakest <= 0 || Shunned.Any(s => s.Map == at.Map && s.UntilLevel >= weakest + 2 && (s.X - at.X) * (s.X - at.X) + (s.Y - at.Y) * (s.Y - at.Y) < 900f)) return;   // cb:fold known already
+        Shunned.Add((at.X, at.Y, at.Map, weakest + 2, now + ShunnedAtMost));
+        if (Shunned.Count > 40) Shunned.RemoveAt(0);   // cb:fold bounded memory
+    }
+    internal bool ShunsHere(int map, float x, float y, DateTime now, int? level = null)
+        => Shunned.Any(s => s.Map == map && now < s.Until && (level ?? Level) < s.UntilLevel && (s.X - x) * (s.X - x) + (s.Y - y) * (s.Y - y) < FallenYards * FallenYards);
+
+    /// <summary>Places where the prey of a quest was hunted out a moment ago: they grow back in five minutes, and until then the next place is better. Party A went back to the same empty spot up to
+    /// six times in a row; empty spots cost it 164 minutes in 24 hours, a ninth of its time (main world, Dec 30, 2026, measure/empty_spot.py, FAULTS 320).</summary>
+    internal List<(int Prey, int Map, float X, float Y, DateTime Utc)> HuntedOut { get; } = new();
+    internal static readonly TimeSpan HuntedOutFor = TimeSpan.FromMinutes(4);
+    internal const float HuntedOutYards = 70f;
+    internal void NoteHuntedOut(int prey, int map, float x, float y, DateTime now)
+    {
+        HuntedOut.RemoveAll(h => now - h.Utc > HuntedOutFor || h.Prey == prey && h.Map == map && (h.X - x) * (h.X - x) + (h.Y - y) * (h.Y - y) < 100f);
+        HuntedOut.Add((prey, map, x, y, now));
+        if (HuntedOut.Count > 40) HuntedOut.RemoveAt(0);   // cb:fold bounded memory
+    }
+    internal bool IsHuntedOut(int prey, int map, float x, float y, DateTime now)
+        => prey > 0 && HuntedOut.Any(h => h.Prey == prey && h.Map == map && now - h.Utc < HuntedOutFor && (h.X - x) * (h.X - x) + (h.Y - y) * (h.Y - y) < HuntedOutYards * HuntedOutYards);
+
     internal bool FellHere(int map, float x, float y, int times, DateTime? at = null)
     {
+        if (Guid == -1 && ShunsHere(map, x, y, at ?? DateTime.UtcNow)) return true;      // the planner of a party
         if (Guid != -1 && (!NormalRules || IsGrouped) || Fallen.Count < times) return false;       // -1: the planner of a party, it remembers for all (FAULTS 163)
         var now = at ?? DateTime.UtcNow;
         return Fallen.Count(f => f.Map == map && now - f.Utc < FallenFor && (f.X - x) * (f.X - x) + (f.Y - y) * (f.Y - y) < FallenYards * FallenYards) >= times;
@@ -763,6 +923,8 @@ public class QuestDeferral
     public DateTime? ExpiresAt { get; set; }
     /// <summary>Bot level required for level-based deferrals. Null = no level gate.</summary>
     public int? RequiredLevel { get; set; }
+    /// <summary>Put aside for its way only: from where, and to where. Null = for anything else.</summary>
+    internal (Vec4 From, Vec4 To)? Way { get; set; }
 
     public bool IsExpired(DateTime now, int botLevel)
     {
